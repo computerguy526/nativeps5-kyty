@@ -158,13 +158,23 @@ private:
 [[nodiscard]] bool Enabled() noexcept; // NPS5_PSM_LODSTATS=1 and KYTY_LOD_STATS_MODE=gpu (read once)
 // NPS5_PSM_LODSTATS_EVERY=<n> (default 1: every frame): the draws of two frames in every n count, and the reports of the
 // others say what those found. A pixel program that counts stores to memory, and behind one that does the GPU shades
-// what is hidden, too. Not counting: the draw uses its plain program, which is noted.
+// what is hidden, too. Not counting: the draw uses its plain program, which is noted. (A draw whose counting program is
+// not built yet uses the plain one as well, and is not noted: the reports of all the others go on.)
 [[nodiscard]] bool Counting() noexcept;
 void               NoteLeftOut() noexcept;
+// NPS5_PSM_LODSTATS_WAIT=1 (off): draws wait for their counting program, and the first one for those of a list. (The
+// test suites' NPS5_PSM_PIPE_WAIT_MS=-1 too.)
+[[nodiscard]] bool Waits() noexcept;
 [[nodiscard]] bool CountClamped() noexcept; // KYTY_LOD_STATS_COUNT (read once)
 // The counters of the draw being recorded: CounterBytes at this GPU address.
 [[nodiscard]] uint64_t CounterAddress();
 
 } // namespace Libs::Graphics::Psm::LodStats
+
+namespace Libs::Graphics::Psm {
+// GET_LOD_STATS at this point of the stream (destination: guest address of the report or 0, size, the packet's control dword):
+// LodStatsCounter::Report forwards here; Keel::Renderer::lod_report too.
+void LodReport(uint64_t destination, uint32_t size, uint32_t control);
+} // namespace Libs::Graphics::Psm
 
 #endif // EMULATOR_SRC_GRAPHICS_PSM_PSM_LODSTATS_H_

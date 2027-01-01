@@ -49,6 +49,9 @@ public:
 		// Background writes (false: only Flush writes; tests).
 		bool                  background_writer = true;
 		uint64_t              flush_interval_ns = 2'000'000'000ull;
+		// New source records are written zstd-packed (RecordSourceZ; the loader reads both forms). The guest-code
+		// journal of the psm renderer (psm_guest_code.h) is this file in that form.
+		bool                  compress = false;
 		// Messages (null: none).
 		std::function<void(const std::string&)> log;
 	};
@@ -87,6 +90,8 @@ public:
 		uint64_t damaged_bytes   = 0; // ignored tail
 		uint64_t recorded_sources = 0;
 		uint64_t recorded_entries = 0;
+		uint64_t source_raw_bytes = 0;    // source records' payloads, as loaded or recorded, unpacked
+		uint64_t source_file_bytes = 0;   // ... and as they are in the file
 		uint64_t written_bytes   = 0;
 		uint64_t write_failures  = 0;
 		bool     over_capacity   = false;
@@ -100,6 +105,9 @@ public:
 	// A source with a back half (Source::back_code). Builds without it stop reading the file there
 	// (and drop the rest on their next write).
 	static constexpr uint32_t RecordMergedSource = 3;
+	// The same two with the payload zstd-packed (Settings::compress).
+	static constexpr uint32_t RecordSourceZ       = 4;
+	static constexpr uint32_t RecordMergedSourceZ = 5;
 
 	explicit ShaderJournal(Settings settings);
 	// Writes pending records.

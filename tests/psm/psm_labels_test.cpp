@@ -11,6 +11,10 @@
 
 using namespace Libs::Graphics::Psm::Labels;
 
+namespace Libs::Graphics::Psm::Labels {
+void NoteWait(uint64_t) noexcept {} // the seam's (psm_seam_sync.mm); the tests call Policy::OnWait
+} // namespace Libs::Graphics::Psm::Labels
+
 namespace {
 
 // The model. Stream packets are recorded into the open tick; Commit() closes it; Complete() runs
@@ -293,6 +297,105 @@ PSM_TEST(gpu_written_memory_stays_on_the_timeline) {
 	m.CpuWrite(L, 9); // stands for the kernel's write
 	PSM_CHECK(m.StreamWrite(L, 0) == Action::Timeline);
 	PSM_CHECK(m.policy.Class(L) == Writer::Stream);
+}
+
+// --- NPS5_PSM_LABEL_WAITED: a label-sized 0 that resets GPU-written data ---------------------------------------
+// The word C is the count at the head of a list. Each frame the stream resets it (a 4-byte fill of 0), a kernel
+// appends to the list through a pointer (count++: the renderer does not know the word as GPU-written, and the
+// policy sees a value the stream never wrote), and a draw reads `count` entries. The GPU runs a frame behind the
+// command processor. Returns the largest count a frame's draw found over what that frame appended (0: right).
+constexpr uint64_t C = 0x1187225a00;
+struct ListModel {
+	Model                 m;
+	std::vector<uint64_t> appended; // per recorded frame: entries its kernel appends
+	explicit ListModel(Mode mode, bool waited_only): m(mode) { m.policy.SetWaitedOnly(waited_only); }
+	// Records frame n: reset, kernel, draw. The kernel and the draw run when the tick completes (RunFrame).
+	Action Record(uint64_t entries) {
+		const auto action = m.StreamWrite(C, 0);
+		appended.push_back(entries);
+		m.Commit();
+		return action;
+	}
+	// The GPU runs the oldest recorded frame: its timeline reset (if any), then its kernel, then its draw.
+	uint64_t RunFrame() {
+		const auto frame = m.done; // index into appended
+		m.Complete();              // the frame's timeline writes land (a reset on the timeline)
+		m.memory[C] += appended[frame]; // the kernel: count += entries
+		const auto count = m.memory[C]; // the draw reads it
+		return count > appended[frame] ? count - appended[frame] : 0;
+	}
+};
+
+// The fault, deterministically: with the reset at record time the GPU, one frame behind, counts on from what the
+// frame before left (its reset landed before that frame's kernel ran): the draw reads entries nothing wrote.
+PSM_TEST(auto_resets_a_gpu_counter_out_of_order) {
+	ListModel l(Mode::Auto, false);
+	PSM_CHECK(l.Record(3) == Action::CpuNow); // frame 1 recorded, reset already in memory
+	PSM_CHECK(l.Record(5) == Action::CpuNow); // frame 2 recorded before the GPU ran frame 1 (labels do not block)
+	PSM_EQ(l.RunFrame(), 0u);                 // frame 1: 0 + 3
+	PSM_EQ(l.RunFrame(), 3u);                 // frame 2: nothing reset the 3 -> 8 entries read, 5 written
+	PSM_CHECK(l.Record(4) == Action::CpuNow); // (the bytes are taken for the game's CPU: rule 4, still record time)
+	PSM_CHECK(l.m.policy.Class(C) == Writer::Cpu);
+}
+
+// With the rule: nobody waits on the word, the reset stays in the stream's order, every frame counts from 0,
+// however far the command processor is ahead.
+PSM_TEST(waited_only_keeps_a_gpu_counter_reset_in_order) {
+	ListModel l(Mode::Auto, true);
+	for (const uint64_t entries: {3u, 5u, 4u, 7u}) {
+		PSM_CHECK(l.Record(entries) == Action::Timeline);
+	}
+	for (int frame = 0; frame < 4; frame++) {
+		PSM_EQ(l.RunFrame(), 0u);
+	}
+	// Interleaved (one frame of lead), over many frames, with the word's class changing on the kernel's values.
+	for (uint64_t n = 0; n < 64; n++) {
+		PSM_CHECK(l.Record(1 + n % 9) == Action::Timeline);
+		if (n % 2 == 1) {
+			PSM_EQ(l.RunFrame(), 0u);
+			PSM_EQ(l.RunFrame(), 0u);
+		}
+	}
+	PSM_EQ(l.m.policy.GetStats().cpu_now_reset + l.m.policy.GetStats().cpu_now_class, 0u);
+	PSM_EQ(l.m.policy.GetStats().unwaited, 33u); // the others were behind a pending timeline write (rule 3)
+}
+
+// A gate word (the CPU writes "ready", the stream waits for it and resets it) is waited on before its reset: the
+// rule changes nothing for it, the CPU's value survives a GPU that is a frame behind.
+PSM_TEST(waited_only_keeps_the_gate) {
+	Model m(Mode::Auto);
+	m.policy.SetWaitedOnly(true);
+	for (int round = 0; round < 3; round++) {
+		m.CpuWrite(G, 1);
+		m.policy.OnWait(G); // WAIT_REG_MEM
+		PSM_CHECK(m.Wait(G, 1));
+		PSM_CHECK(m.StreamWrite(G, 0) == Action::CpuNow);
+		m.Commit();
+		m.CpuWrite(G, 1);
+		m.CompleteAll();
+		PSM_CHECK(m.Wait(G, 1));
+	}
+	PSM_EQ(m.policy.GetStats().unwaited, 0u);
+	// A label reset before the stream first waits on it goes with the timeline once, then at record time.
+	PSM_CHECK(m.StreamWrite(L, 0) == Action::Timeline);
+	m.Commit();
+	m.CompleteAll();
+	m.policy.OnWait(L);
+	PSM_CHECK(m.StreamWrite(L, 0) == Action::CpuNow);
+	PSM_EQ(m.policy.GetStats().unwaited, 1u);
+	// A word of the CPU class (rule 4) that nobody waits on: its "done" stays behind the GPU work too.
+	Model d(Mode::Auto);
+	d.policy.SetWaitedOnly(true);
+	(void)d.StreamWrite(L, 1);
+	d.Commit();
+	d.CompleteAll();
+	d.CpuWrite(L, 0x77);
+	PSM_CHECK(d.StreamWrite(L, 1) == Action::Timeline);
+	PSM_CHECK(d.policy.Class(L) == Writer::Cpu);
+	// Off (the default): as before.
+	Model o(Mode::Auto);
+	PSM_CHECK(!o.policy.WaitedOnly());
+	PSM_CHECK(o.StreamWrite(L, 0) == Action::CpuNow);
 }
 
 // 4-byte words compare 4 bytes.

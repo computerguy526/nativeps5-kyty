@@ -2,16 +2,21 @@
 // chain on a real device. The device, memory and pass packages are small stand-ins; all data is
 // generated.
 // psm-src: src/graphics/psm/psm_sync.mm
+// psm-src: src/common/flightRec.cpp
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump_copy.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_present_order.h"
+#include "graphics/psm/psm_present_shader.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "psm_test.h"
+#include "keel/stall.h"
 
 #include <atomic>
 #include <mutex>
@@ -38,12 +43,19 @@ struct Write {
 };
 std::vector<Write> g_writes;
 int                g_metadata = 0;
+// NPS5_PSM_WRITE_NOTE_ONCE stand-ins
+int      g_note_once      = 0;
+bool     g_versions_read  = false;
+uint64_t g_surface_epoch  = 1, g_surface_changes = 0;
+bool     g_notes_change   = false; // NoteMemoryWritten changes something each time (negative control)
+int      g_memory_notes   = 0;
+uint64_t g_counts[16]     = {};
 } // namespace
 
 void Unsupported(const char* what) {
 	std::fprintf(stderr, "unsupported: %s\n", what);
 }
-void FatalGpu(const char* why) {
+void FatalGpu(const char* why, int) {
 	std::fprintf(stderr, "FAIL fatal: %s\n", why);
 	std::_Exit(3);
 }
@@ -115,7 +127,16 @@ void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
 void NoteSmallFill(uint64_t, uint64_t, uint32_t) {}
-void NoteMemoryWritten(uint64_t, uint64_t) {}
+void NoteMemoryWritten(uint64_t, uint64_t) {
+	g_memory_notes++;
+	g_surface_changes += g_notes_change ? 1u : 0u;
+}
+uint64_t MemoryNoteEpoch() {
+	return g_surface_epoch;
+}
+uint64_t MemoryNoteChanges() {
+	return g_surface_changes;
+}
 bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 	return false;
 }
@@ -125,9 +146,11 @@ void AddResident(id<MTLAllocation>, ResidencyClass) {}
 bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && size <= Bytes && address - Base <= Bytes - size;
 }
+void LogGuestWrite(const char*, uint64_t, uint64_t) {}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
+void NoteWriterForLog(uint64_t) noexcept {}
 BufferRef Resolve(uint64_t address, uint64_t size, Access) {
 	if (!IsMapped(address, size)) {
 		return {};
@@ -163,6 +186,22 @@ uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 }
 bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
+}
+int WriteNoteOnce() noexcept {
+	return g_note_once;
+}
+bool ResolveLaps() noexcept {
+	return false;
+}
+uint64_t BeginWriteNote() noexcept {
+	static uint64_t serial = 0;
+	return ++serial;
+}
+bool VersionsReadSince(uint64_t, uint64_t, uint64_t) noexcept {
+	return std::exchange(g_versions_read, false);
+}
+void CountResolve(ResolveCount what, uint64_t value) noexcept {
+	g_counts[size_t(what)] += value;
 }
 } // namespace Memory
 
@@ -552,6 +591,230 @@ PSM_TEST(label_fills_do_not_cut_a_pass) {
 	PSM_CHECK(g_render == nil);
 	Sync::WaitIdle();
 	PSM_EQ(*Word(1024 + 60), 9u);
+}
+
+// NPS5_PSM_WRITE_NOTE_ONCE: a range written again in the same tick and encoder is noted once, unless
+// page versions were read or surfaces changed in between; =2 notes it all the same and checks it.
+PSM_TEST(write_notes_once_per_tick_and_encoder) {
+	if (!Start()) {
+		return;
+	}
+	using RC = Memory::ResolveCount;
+	const auto notes = [](int once, auto&& between) {
+		g_note_once = once;
+		g_writes.clear();
+		g_memory_notes = 0;
+		(void)ComputeEncoder();
+		Sync::NoteGpuWrite(Base + 4096, 8192);
+		between();
+		Sync::NoteGpuWrite(Base + 4096, 8192);
+		const int marked = int(g_writes.size());
+		PSM_CHECK(g_memory_notes == marked);
+		(void)Commit("test");
+		return marked;
+	};
+	const auto nothing = [] {};
+	PSM_CHECK(notes(0, nothing) == 2); // off: as before
+	PSM_CHECK(notes(1, nothing) == 1); // on: the repeat is left out
+	PSM_CHECK(g_counts[size_t(RC::NoteRepeats)] == 1);
+	// Negative controls: each of these makes the repeat count again.
+	PSM_CHECK(notes(1, [] { g_versions_read = true; }) == 2);           // a version reader in between
+	PSM_CHECK(notes(1, [] { g_surface_epoch++; }) == 2);                // a surface changed
+	PSM_CHECK(notes(1, [] { (void)Commit("tick"); (void)ComputeEncoder(); }) == 2); // another tick
+	PSM_CHECK(notes(1, [] { EndEncoders(); (void)ComputeEncoder(); }) == 2);        // another encoder
+	// Another range (same base, smaller) is noted: only equal ranges are repeats.
+	g_note_once = 1;
+	g_writes.clear();
+	(void)ComputeEncoder();
+	Sync::NoteGpuWrite(Base + 4096, 8192);
+	Sync::NoteGpuWrite(Base + 4096, 4096);
+	Sync::NoteGpuWrite(Base + 8192, 8192);
+	PSM_CHECK(g_writes.size() == 3);
+	(void)Commit("ranges");
+	// The first note of a tick is never left out: the same range in the next tick counts.
+	g_note_once = 1;
+	g_writes.clear();
+	(void)ComputeEncoder();
+	Sync::NoteGpuWrite(Base, 256);
+	(void)Commit("a");
+	(void)ComputeEncoder();
+	Sync::NoteGpuWrite(Base, 256);
+	PSM_CHECK(g_writes.size() == 2 && g_writes[0].tick != g_writes[1].tick);
+	(void)Commit("b");
+	// Shadow: noted twice, checked, nothing wrong; then a NoteMemoryWritten that changes something is caught.
+	const auto shadow = g_counts[size_t(RC::NoteShadow)];
+	PSM_CHECK(notes(2, nothing) == 2);
+	PSM_CHECK(g_counts[size_t(RC::NoteShadow)] == shadow + 1 && g_counts[size_t(RC::NoteWrong)] == 0);
+	g_notes_change = true;
+	PSM_CHECK(notes(2, nothing) == 2);
+	g_notes_change = false;
+	PSM_CHECK(g_counts[size_t(RC::NoteWrong)] == 1);
+	g_note_once = 0;
+}
+
+// rayflick6 12-13: a frame dump's pass in a command buffer of its own after the frame (psm_device DumpFrame) reads a
+// display buffer that a kernel wrote without Metal tracking it (an argument-table storage image; here an untracked
+// texture). Ordered (psmsync's fences), it reads what the kernel wrote, every time. The negative control, the same
+// pass unordered (as before 12-13), may run before the kernel's write lands and read the old picture: reported, not
+// required (a race), but where it shows it shows the A-B-A "repeated frames" of all-frame captures.
+namespace {
+uint32_t DumpAfterSlowKernel(bool ordered, FrameGate* gate = nullptr, bool fenced_kernel = true) {
+	id<MTLDevice> device = PsmTest::Device();
+	auto* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+	td.usage       = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	td.storageMode = MTLStorageModeShared;
+	td.hazardTrackingMode = MTLHazardTrackingModeUntracked; // as a write through an argument table
+	id<MTLTexture> picture = [device newTextureWithDescriptor:td];
+	std::vector<uint32_t> old(64 * 64, 0xff0000ffu); // red (RGBA8: r in the low byte)
+	[picture replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:old.data() bytesPerRow:64 * 4];
+	static NSString* source =
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	     "kernel void slow_picture(texture2d<float, access::write> t [[texture(0)]], uint2 i [[thread_position_in_grid]]) {\n"
+	     "  uint x = i.x * 977u + i.y;\n"
+	     "  for (uint k = 0; k < 20000; k++) x = x * 1664525u + 1013904223u;\n"
+	     "  if (i.x < 64u && i.y < 64u) t.write(x == 0x12345u ? float4(0, 0, 1, 1) : float4(0, 1, 0, 1), i);\n}\n";
+	id<MTLComputePipelineState> kernel = Compute::BuiltinPipeline("slow_picture", source, @"slow_picture");
+	PSM_CHECK(kernel != nil);
+	if (fenced_kernel) {
+		id<MTLComputeCommandEncoder> e = ComputeEncoder();
+		Sync::BeginDispatchRanges();
+		Sync::BeforeDispatch(e, false);
+		[e setComputePipelineState:kernel];
+		[e setTexture:picture atIndex:0];
+		[e dispatchThreads:MTLSizeMake(64 * 16, 64 * 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+	} else { // a write the fence chain does not see (what the present raced in Rayman)
+		EndEncoders();
+		id<MTLComputeCommandEncoder> e = [CommandBuffer() computeCommandEncoder];
+		[e setComputePipelineState:kernel];
+		[e setTexture:picture atIndex:0];
+		[e dispatchThreads:MTLSizeMake(64 * 16, 64 * 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+		[e endEncoding];
+	}
+	if (gate != nullptr) {
+		gate->FrameEnd(CommandBuffer());
+	}
+	(void)Commit("frame");
+	static id<MTLRenderPipelineState> show = [] {
+		NSError*       error = nil;
+		id<MTLLibrary> lib   = [PsmTest::Device() newLibraryWithSource:@(PresentShaderSource) options:nil error:&error];
+		auto*          desc  = [MTLRenderPipelineDescriptor new];
+		desc.vertexFunction                  = [lib newFunctionWithName:@"psm_present_vs"];
+		desc.fragmentFunction                = [lib newFunctionWithName:@"psm_present_fs"];
+		desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		return [PsmTest::Device() newRenderPipelineStateWithDescriptor:desc error:&error];
+	}();
+	PSM_CHECK(show != nil);
+	id<MTLSamplerState>  sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+	id<MTLCommandBuffer> cb      = [PsmTest::Queue() commandBuffer]; // the dump's own, as DumpFrame's
+	if (gate != nullptr) {
+		gate->PresentStart(cb);
+	}
+	id<MTLTexture>       small   = EncodeDumpCopy(device, cb, picture, 8, 8, show, sampler, ordered);
+	PSM_CHECK(small != nil);
+	[cb commit];
+	[cb waitUntilCompleted];
+	uint32_t bgra = 0;
+	[small getBytes:&bgra bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
+	Sync::WaitIdle();
+	return bgra & 0x00ffffffu; // B G R
+}
+} // namespace
+
+PSM_TEST(a_frame_dump_reads_what_the_frame_wrote) {
+	if (!Start()) return;
+	constexpr uint32_t Green = 0x0000ff00u, Red = 0x00ff0000u; // BGRA8 in memory: b, g, r
+	int ordered_new = 0, unordered_old = 0, unordered_new = 0;
+	for (int i = 0; i < 6; i++) {
+		ordered_new += DumpAfterSlowKernel(true) == Green ? 1 : 0;
+		const auto u = DumpAfterSlowKernel(false);
+		unordered_old += u == Red ? 1 : 0;
+		unordered_new += u == Green ? 1 : 0;
+	}
+	PSM_EQ(ordered_new, 6);
+	std::printf("     negative control (unordered dump): %d of 6 read the old picture, %d the new one%s\n", unordered_old,
+	            unordered_new, unordered_old == 0 ? " (no race this time: inconclusive)" : "");
+	PSM_EQ(unordered_old + unordered_new, 6); // nothing else than one of the two pictures
+}
+
+// rayflick6 12-13: NPS5_PSM_PRESENT_AFTER_FRAME (psm_present_order.h). The present's command buffer waits on the GPU for
+// the frame's last one, so it shows a write that no fence orders (here: a kernel in an encoder without the psmsync
+// hooks). Negative controls: without the gate (reported: a race), and a gate that is off (nil device) does nothing.
+PSM_TEST(a_present_after_the_frame_shows_what_the_frame_wrote) {
+	if (!Start()) return;
+	constexpr uint32_t Green = 0x0000ff00u, Red = 0x00ff0000u;
+	FrameGate gate(PsmTest::Device());
+	PSM_CHECK(gate.On());
+	int gated_new = 0, bare_old = 0, bare_new = 0;
+	for (int i = 0; i < 6; i++) {
+		gated_new += DumpAfterSlowKernel(false, &gate, false) == Green ? 1 : 0;
+		const auto u = DumpAfterSlowKernel(false, nullptr, false);
+		bare_old += u == Red ? 1 : 0;
+		bare_new += u == Green ? 1 : 0;
+	}
+	PSM_EQ(gated_new, 6);
+	PSM_EQ(gate.Value(), uint64_t {6});
+	std::printf("     negative control (no gate, unfenced kernel): %d of 6 showed the old picture, %d the new one%s\n", bare_old,
+	            bare_new, bare_old == 0 ? " (no race this time: inconclusive)" : "");
+	PSM_EQ(bare_old + bare_new, 6);
+	FrameGate off(nil);
+	PSM_CHECK(!off.On());
+	off.FrameEnd(CommandBuffer()); // nothing encoded
+	off.PresentStart(CommandBuffer());
+	PSM_EQ(off.Value(), uint64_t {0});
+	(void)Commit("off");
+	Sync::WaitIdle();
+}
+
+// KEEL_STALL_WATCH: every wait of psm_sync takes its registry slot and leaves it on every path (an early return on a completed
+// tick, a real wait, the runner's operations, a priority-operation wait, an injected end-of-pipe hold that ends at shutdown).
+static size_t Registered() {
+	Keel::Stall::WaitView v[Keel::Stall::kSlots];
+	return Keel::Stall::Snapshot(v, Keel::Stall::kSlots, Keel::Stall::NowNs());
+}
+PSM_TEST(stall_scopes_are_left_on_every_path) {
+	if (!Start()) return;
+	Keel::Stall::g_level.store(1);
+	const auto taken = Keel::Stall::Taken();
+	Sync::WaitIdle();
+	Sync::Wait(1, Sync::WaitReason::Tick); // long complete: returns before any slot
+	PSM_EQ(Registered(), size_t {0});
+	SlowStore(0, 5);
+	std::atomic<int> ran {0};
+	std::atomic<size_t> during {0};
+	Sync::DeferPriorityOperation([&] {
+		during = Registered(); // the runner's own slot is taken while it runs this
+		ran++;
+	});
+	const auto tick = Sync::Flush(Sync::FlushCause::SliceEnd);
+	Sync::Wait(tick, Sync::WaitReason::Tick);
+	Sync::WaitPriorityOperations(tick);
+	PSM_EQ(ran.load(), 1);
+	PSM_CHECK(during.load() >= 1);
+	PSM_CHECK(Keel::Stall::Taken() > taken);
+	PSM_EQ(Registered(), size_t {0});
+	// an injected hold in an interrupt operation: the runner's slot ages; it ends when the supervisor stops (shutdown)
+	std::atomic<uint64_t> flips {0};
+	Keel::Stall::Inject::SetFlipCounter(&flips);
+	Keel::Stall::Inject::Arm(Keel::Stall::Inject::Parse("eop:0", "1"));
+	Sync::DeferPriorityOperation([&] { ran++; }, Sync::OpKind::EopInterrupt);
+	const auto held = Sync::Flush(Sync::FlushCause::SliceEnd);
+	bool       seen = false;
+	for (int i = 0; i < 200 && !seen; i++) {
+		Keel::Stall::WaitView v[Keel::Stall::kSlots];
+		const size_t          n = Keel::Stall::Snapshot(v, Keel::Stall::kSlots, Keel::Stall::NowNs());
+		for (size_t k = 0; k < n; k++) seen |= v[k].site == Keel::Stall::Site::Priority && v[k].a == held && v[k].age_ms >= 100;
+		usleep(10'000);
+	}
+	PSM_CHECK(seen);
+	PSM_EQ(ran.load(), 1); // held
+	Keel::Stall::g_stopping.store(true);
+	Sync::WaitPriorityOperations(held);
+	PSM_EQ(ran.load(), 2);
+	PSM_EQ(Registered(), size_t {0});
+	Keel::Stall::g_stopping.store(false);
+	Keel::Stall::Inject::Arm({});
+	Keel::Stall::Inject::SetFlipCounter(nullptr);
+	Keel::Stall::g_level.store(0);
 }
 
 PSM_TEST(shutdown_runs_everything) {

@@ -217,8 +217,20 @@ uint32_t GetBdaPointer(ValueEmitContext& ctx, uint32_t address) {
 	return result;
 }
 
+// What an unbacked page reads as (LoadBdaDword's `missing`, for bda_read_dword).
+uint32_t BdaMissingValue(EmitterState& state) {
+	return ConstantU32(state, state.program.info.uses_bvh ? ~0u : 0u);
+}
+
 uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = false) {
-	auto&      state   = ctx.state;
+	auto& state = ctx.state;
+	if (!coherent && state.bda_read_function != 0) {
+		// KYTY_BDA_READ_CALL: one call instead of the call + if/else + phi below.
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), result,
+		                          state.bda_read_function, address);
+		return result;
+	}
 	const auto bda     = GetBdaPointer(ctx, address);
 	const auto present =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
@@ -228,6 +240,18 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	const auto missing = ConstantU32(state, state.program.info.uses_bvh ? ~0u : 0u);
 	return EmitValueOrDefaultIfCondition(state, present, TypeU32(state), missing, [&]() {
 		auto pointer = state.builder.AllocateId();
+		if (coherent && GetCodegenOptions().coherent_bda_atomic) {
+			// KYTY_COHERENT_BDA_ATOMIC: a relaxed device-scope atomic load, then an acquire barrier
+			// so the loads after it (the published payload) are not older than the flag.
+			state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+			                          bda);
+			const auto value = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+			                          ConstantU32(state, spv::ScopeDevice),
+			                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+			EmitDeviceAtomicMemoryBarrier(state);
+			return value;
+		}
 		if (coherent) {
 			const auto block = state.builder.DecoratedType(
 			    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
@@ -455,9 +479,24 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 }
 
 // A coherent (GLC/DLC) load of a 32-bit word as GetCoherentLoadMode asks (SpirvEmitter.h).
+static bool CoherentBufferAtomicOn(const EmitterState& state) {
+	return GetCodegenOptions().CoherentBufferAtomicFor(state.program.shader_hash);
+}
+
 static uint32_t EmitCoherentWordLoad(EmitterState& state, uint32_t pointer) {
 	const auto mode  = GetCoherentLoadMode();
 	const auto value = state.builder.AllocateId();
+	if (CoherentBufferAtomicOn(state)) {
+		// KYTY_COHERENT_BUFFER_ATOMIC: relaxed device-scope atomic load, then the acquire barrier
+		// so the loads after it (the published payload) are not older than the flag. A DWORDX2+
+		// load reaches here once per dword: the flag dword is polled atomically, the barrier
+		// follows each dword, then the rest is read.
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+		EmitDeviceAtomicMemoryBarrier(state);
+		return value;
+	}
 	if (mode == CoherentLoadMode::Acquire || mode == CoherentLoadMode::Relaxed) {
 		const uint32_t semantics =
 		    mode == CoherentLoadMode::Acquire
@@ -480,8 +519,9 @@ static uint32_t EmitCoherentWordLoad(EmitterState& state, uint32_t pointer) {
 uint32_t LoadWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
                           uint32_t index) {
 	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
-	if (resource.memory_access != spv::MemoryAccessMaskNone &&
-	    GetCoherentLoadMode() != CoherentLoadMode::Plain) {
+	if (resource.memory_access != spv::MemoryAccessMaskNone && resource.element_bits == 32u &&
+	    (GetCoherentLoadMode() != CoherentLoadMode::Plain ||
+	     CoherentBufferAtomicOn(ctx.state))) {
 		return EmitCoherentWordLoad(ctx.state, pointer);
 	}
 	const auto value = ctx.state.builder.AllocateId();
@@ -673,9 +713,17 @@ void StoreSubword(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo me
 
 void StoreWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource, uint32_t index,
                        uint32_t data) {
-	ctx.state.builder.AddFunction(spv::OpStore,
-	                              EmitMemoryElementPointer(ctx.state, resource, index), data,
-	                              resource.memory_access);
+	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
+	if (resource.memory_access != spv::MemoryAccessMaskNone && resource.element_bits == 32u &&
+	    CoherentBufferAtomicOn(ctx.state)) {
+		// KYTY_COHERENT_BUFFER_ATOMIC: release barrier, then a relaxed device-scope atomic store.
+		EmitDeviceAtomicMemoryBarrier(ctx.state);
+		ctx.state.builder.AddFunction(spv::OpAtomicStore, pointer,
+		                              ConstantU32(ctx.state, spv::ScopeDevice),
+		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), data);
+		return;
+	}
+	ctx.state.builder.AddFunction(spv::OpStore, pointer, data, resource.memory_access);
 }
 
 void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -1594,7 +1642,16 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
 				    const auto pointer = state.builder.AllocateId();
 				    state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
 				                              pointer, host);
-				    if (bits == 32u && IndirectLoadCoherent(ctx, inst)) {
+				    if (bits == 32u && IndirectLoadCoherent(ctx, inst) &&
+				        GetCodegenOptions().coherent_bda_atomic) {
+					    // KYTY_COHERENT_BDA_ATOMIC: release barrier, then a relaxed device-scope
+					    // atomic store (a `coherent device` store is not seen by other cores).
+					    EmitDeviceAtomicMemoryBarrier(state);
+					    state.builder.AddFunction(spv::OpAtomicStore, pointer,
+					                              ConstantU32(state, spv::ScopeDevice),
+					                              ConstantU32(state, spv::MemorySemanticsMaskNone),
+					                              value);
+				    } else if (bits == 32u && IndirectLoadCoherent(ctx, inst)) {
 					    // KYTY_INDIRECT_COHERENT: a GLC/DLC store is Coherent and Volatile, so a
 					    // polling workgroup of the same dispatch sees it.
 					    const auto block = state.builder.DecoratedType(
@@ -3160,6 +3217,40 @@ uint32_t EmitBdaDeviceAddress(ValueEmitContext& ctx, uint32_t guest_address) {
 	return GetBdaPointer(ctx, guest_address);
 }
 
+// KYTY_BDA_READ_CALL: u32 bda_read_dword(u64 address) = LoadBdaDword's plain read (the page's
+// device address through get_bda_pointer, the dword there or the missing value).
+void DefineBdaReadFunction(EmitterState& state) {
+	if (!state.bda_read_call || state.bda_pointer_function == 0) {
+		return;
+	}
+	const auto u64           = TypeU64(state);
+	const auto u32           = TypeU32(state);
+	const auto function_type = state.builder.Type(spv::OpTypeFunction, u32, u64);
+	state.bda_read_function  = state.builder.AllocateId();
+	const auto address       = state.builder.AllocateId();
+	state.builder.AddName(state.bda_read_function, "bda_read_dword");
+	state.builder.AddFunction(spv::OpFunction, u32, state.bda_read_function,
+	                          spv::FunctionControlMaskNone, function_type);
+	state.builder.AddFunction(spv::OpFunctionParameter, u64, address);
+	EmitLabel(state, state.builder.AllocateId());
+	const auto bda = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, u64, bda, state.bda_pointer_function, address);
+	const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+	const auto value   = EmitValueOrDefaultIfCondition(state, present, u32, BdaMissingValue(state), [&]() {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
+		const auto         loaded    = state.builder.AllocateId();
+		constexpr uint32_t alignment = sizeof(uint32_t);
+		const auto access = GetCodegenOptions().volatile_loads
+		                        ? spv::MemoryAccessAlignedMask | spv::MemoryAccessVolatileMask
+		                        : spv::MemoryAccessAlignedMask;
+		state.builder.AddFunction(spv::OpLoad, u32, loaded, pointer, access, alignment);
+		return loaded;
+	});
+	state.builder.AddFunction(spv::OpReturnValue, value);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
 void DefineGetBdaPointer(EmitterState& state) {
 	if (!state.program.info.uses_dma) {
 		return;
@@ -3695,7 +3786,9 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                             access.byte_offset, ConstantU32(state, 2)));
 	// KYTY_COHERENT_LOAD_MODE / _ACQUIRE: a coherent scalar load as the vector ones (not Plain).
 	const bool coherent = access.memory_access != spv::MemoryAccessMaskNone &&
-	                      GetCoherentLoadMode() != CoherentLoadMode::Plain;
+	                      access.element_bits == 32u &&
+	                      (GetCoherentLoadMode() != CoherentLoadMode::Plain ||
+	                       CoherentBufferAtomicOn(state));
 	const auto load     = [&](uint32_t pointer) {
 		return coherent ? EmitCoherentWordLoad(state, pointer)
 		                : EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
@@ -4127,6 +4220,65 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	ctx.Define(inst, value);
 }
 
+// KYTY_GLOBAL_STORES (CodegenOptions::global_stores): a FLAT/GLOBAL store to a guest address,
+// written through BDA as StoreIndirectBuffer writes (aligned dword; a byte or short replaces its
+// bits of the dword atomically; a GLC dword store is a device atomic with KYTY_COHERENT_BDA_ATOMIC).
+void StoreAddressBda(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                     uint32_t bits) {
+	auto&      state   = ctx.state;
+	const auto guest   = GuestAddress(ctx, inst, mem);
+	const auto value   = ctx.Arg(inst, inst.NumArgs() - 2);
+	const auto active  = ctx.Arg(inst, inst.NumArgs() - 1);
+	const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), guest,
+	                            ConstantDeviceAddress(state, ~uint64_t {3}));
+	uint32_t   mask    = 0;
+	uint32_t   shifted = 0;
+	if (bits != 32u) {
+		const auto mask_bits = ConstantU32(state, bits == 8u ? 0xffu : 0xffffu);
+		const auto shift     = Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
+		                              Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+		                                     Unary(state, spv::OpUConvert, TypeU32(state), guest),
+		                                     ConstantU32(state, 3)),
+		                              ConstantU32(state, 3));
+		mask    = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), mask_bits, shift);
+		shifted = Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
+		                 Binary(state, spv::OpBitwiseAnd, TypeU32(state), value, mask_bits), shift);
+	}
+	const BdaStoreLogValue log {bits == 32u ? value : shifted,
+	                            bits == 32u ? ConstantU32(state, ~0u) : mask};
+	(void)WriteBdaIfMapped(
+	    ctx, aligned, active, TypeU32(state), ConstantU32(state, 0),
+	    [&](uint32_t host) {
+		    const auto pointer = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+		                              host);
+		    if (bits == 32u && mem.coherent && GetCodegenOptions().coherent_bda_atomic) {
+			    EmitDeviceAtomicMemoryBarrier(state);
+			    state.builder.AddFunction(spv::OpAtomicStore, pointer,
+			                              ConstantU32(state, spv::ScopeDevice),
+			                              ConstantU32(state, spv::MemorySemanticsMaskNone), value);
+		    } else if (bits == 32u) {
+			    constexpr uint32_t alignment = sizeof(uint32_t);
+			    state.builder.AddFunction(spv::OpStore, pointer, value,
+			                              mem.coherent ? spv::MemoryAccessAlignedMask |
+			                                                 spv::MemoryAccessVolatileMask
+			                                           : spv::MemoryAccessAlignedMask,
+			                              alignment);
+		    } else {
+			    (void)AtomicUpdate(state, pointer, IR::ResourceKind::IndirectBuffer,
+			                       [&](uint32_t old) {
+				                       return Binary(
+				                           state, spv::OpBitwiseOr, TypeU32(state),
+				                           Binary(state, spv::OpBitwiseAnd, TypeU32(state), old,
+				                                  Unary(state, spv::OpNot, TypeU32(state), mask)),
+				                           shifted);
+			                       });
+		    }
+		    return ConstantU32(state, 0);
+	    },
+	    GetCodegenOptions().bda_store_log ? &log : nullptr);
+}
+
 void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.state.lds_slot_plan && ctx.Memory(inst).kind == IR::ResourceKind::Lds) {
 		StoreLdsSlot(ctx, inst);
@@ -4134,6 +4286,12 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	const auto  op                = inst.GetOpcode();
 	const auto& mem               = ctx.Memory(inst);
+	if (const auto address_info = IR::AddressOpcodeInfoOf(op);
+	    address_info.access == IR::AddressAccess::Write && mem.kind != IR::ResourceKind::Scratch &&
+	    GetCodegenOptions().global_stores) {
+		StoreAddressBda(ctx, inst, mem, address_info.data_bits);
+		return;
+	}
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();

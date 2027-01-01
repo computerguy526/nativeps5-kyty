@@ -8,7 +8,6 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
-#include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/compileProgress.h"
@@ -30,9 +29,18 @@
 #include "graphics/presentation/window/gamepadTouchDispatch.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/macosMenu.h"
+#include "graphics/presentation/window/macosQuit.h"
+#include "graphics/presentation/window/hostQuit.h"
 #include "graphics/presentation/window/padFocus.h"
+#include "graphics/presentation/window/padThread.h"
 #include "graphics/presentation/window/windowInternal.h"
-#include "kytyGitVersion.h"
+#include "graphics/psm/psm_capture.h"
+#include "graphics/presentation/window/windowTitle.h"
+#include "keel/host.h"
+#include "keel/host/frame_qos.h"
+#include "keel/host/keys.h"
+#include "keel/host/screen.h"
+#include "keel/host/signpost.h"
 #include "libs/controller.h"
 #include "libs/wheelHost.h"
 #include "loader/systemContent.h"
@@ -48,7 +56,6 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
-#include <fmt/format.h>
 #include <memory>
 #include <mutex>
 #include <objc/message.h>
@@ -211,7 +218,6 @@ static void RefreshDisplayLuminance(SDL_Window* window) {
 static void RefreshDisplayLuminance(SDL_Window* /*window*/) {}
 #endif
 
-constexpr const char* KYTY_SDL_WINDOW_CAPTION = "Game";
 
 static void GameEventQuit(WindowLoopState& game) {
 	LOGF("Event: quit\n");
@@ -585,6 +591,72 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+// KEEL_HOST=1: the window-level keys through keel/host/keys.h (tests/keel/KeelKeysTests.cpp pins them against the switch below).
+// True: the key is the window's and the game never sees it.
+static bool HandleKeelKey(WindowLoopState& game, const SDL_Event& event, bool pressed) {
+	namespace K = Keel::Host::Keys;
+	KEEL_SIGNPOST_EVENT("key");
+#if defined(__APPLE__)
+	constexpr bool kApple = true;
+#else
+	constexpr bool kApple = false;
+#endif
+	const auto route = K::RouteKey(static_cast<uint32_t>(event.key.key), static_cast<uint16_t>(event.key.mod), pressed,
+	                               {kApple, Keel::Host::CaptureHandler() != nullptr});
+	if (!route.consumed) {
+		return false;
+	}
+	if (!route.fire) {
+		return true;
+	}
+	switch (route.action) {
+		case K::Action::Quit: GameEventQuit(game); break;
+		case K::Action::ToggleFullscreen: ToggleDesktopFullscreen(); break;
+		case K::Action::FramerateHotkey:
+#if defined(__APPLE__)
+			if (!event.key.repeat) {
+				CallHostFramerateHotkey();
+			}
+#endif
+			break;
+		case K::Action::ToggleMouseToJoystick: HostInputToggleMouseToJoystick(); break;
+		case K::Action::CycleKeyboardPlayer: Controller::CycleKeyboardPlayer(); break;
+		case K::Action::OverlayCycleLimit:
+			// as the original: Ctrl cycles the limit (and shows the overlay); a Ctrl press that did not cycle is a Shift or plain press
+			if (VideoOut::CycleFrameLimit()) {
+				if (!PerformanceOverlayEnabled()) {
+					TogglePerformanceOverlay();
+				}
+			} else if ((event.key.mod & SDL_KMOD_SHIFT) != 0) {
+				TogglePerformanceOverlayDetails();
+			} else {
+				TogglePerformanceOverlay();
+			}
+			break;
+		case K::Action::OverlayDetails: TogglePerformanceOverlayDetails(); break;
+		case K::Action::OverlayToggle: TogglePerformanceOverlay(); break;
+		case K::Action::Capture:
+			if (auto* handler = Keel::Host::CaptureHandler()) {
+				handler();
+			}
+			break;
+		case K::Action::Game: return false;
+	}
+	return true;
+}
+
+static void DispatchPadEvent(SDL_Event* event, double time_s);
+
+// The system overlay's input filter keeps unsynchronised session state that the window thread also updates (visibility
+// events). With KEEL_PAD_THREAD=1 pad events reach it from the pad worker, so both callers take this lock; it is only
+// taken while the worker runs, so the default path is unchanged. The filter body does not call SDL window APIs for pad events.
+static std::mutex g_overlay_filter_mutex;
+static bool FilterSystemOverlayInput(const SDL_Event& event) {
+	if (!g_pad_thread.Running()) return ProcessSystemOverlayInput(event);
+	std::scoped_lock lock(g_overlay_filter_mutex);
+	return ProcessSystemOverlayInput(event);
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
@@ -630,7 +702,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				case KeyRoute::Owner::Game: break;
 			}
 		}
-		switch (event->key.key) {
+		if (Keel::Host::Selected() == Keel::Host::Impl::Keel && HandleKeelKey(game, *event, pressed)) {
+			return;
+		}
+		if (Keel::Host::Selected() == Keel::Host::Impl::Kyty) switch (event->key.key) {
 #if defined(__APPLE__)
 			// winresize: F11 and Cmd+Ctrl+F (the macOS shortcut) toggle desktop fullscreen;
 			// Alt+Enter too. Cmd+Q quits cleanly instead of being forwarded to game pad input.
@@ -676,6 +751,22 @@ void WindowContext::ProcessEvent(double time_s) {
 				}
 				break;
 #endif
+			case SDLK_EQUALS: {
+				// NPS5_PSM_CAPTURE_KEY=1 (diagnostic, off): '=' captures the next frames and passes (psm_capture.h).
+				static const bool capture_key = [] {
+					const char* v = std::getenv("NPS5_PSM_CAPTURE_KEY");
+					return v != nullptr && v[0] == '1';
+				}();
+				if (!capture_key) {
+					break;
+				}
+				if (pressed && !event->key.repeat) {
+					const auto n = Libs::Graphics::Psm::CaptureKeyPresses().fetch_add(1) + 1;
+					std::fprintf(stderr, "[capture] key '=' pressed (%u): capturing the next frames\n", n);
+					FlightRec::Trigger("key"); // KYTY_FLIGHTREC on: the rings of the moment too (no-op when off)
+				}
+				return;
+			}
 			case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();
@@ -709,7 +800,7 @@ void WindowContext::ProcessEvent(double time_s) {
 			default: break;
 		}
 	}
-	if (ProcessSystemOverlayInput(*event)) {
+	if (FilterSystemOverlayInput(*event)) {
 		return;
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
@@ -725,6 +816,7 @@ void WindowContext::ProcessEvent(double time_s) {
 		case SDL_EVENT_QUIT: GameEventQuit(game); break;
 
 		case SDL_EVENT_TERMINATING: GameEventTerminate(game); break;
+		// (HostQuit::IsQuitEvent names these two: tests/HostQuitTests.cpp)
 
 		case SDL_EVENT_LOW_MEMORY: GameEventLowMemory(); break;
 
@@ -851,6 +943,17 @@ void WindowContext::ProcessEvent(double time_s) {
 			break;
 		}
 
+		default:
+			if (event->type >= PadThread::First && event->type <= PadThread::Last) {
+				DispatchPadEvent(event, time_s);
+			}
+	}
+}
+
+// Shared by the original window loop and the optional sole SDL pad consumer.
+// Keep all mapping, device routing and Controller update entry points identical.
+static void DispatchPadEvent(SDL_Event* event, double time_s) {
+	switch (event->type) {
 		case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
 			EventController c {};
 
@@ -933,7 +1036,7 @@ void WindowContext::ProcessEvent(double time_s) {
 
 namespace {
 
-// The window title with compile progress (window thread only). `base` is the diagnostic title
+// The window title with compile progress (window thread only). `base` is the title
 // UpdateTitle built (empty before the first frame); the status is appended on every poll.
 struct ProgressTitle {
 	std::string                    base;
@@ -944,15 +1047,6 @@ struct ProgressTitle {
 ProgressTitle& GetProgressTitle() {
 	static ProgressTitle state;
 	return state;
-}
-
-std::string ProgressTitleName() {
-	static std::string name;
-	char               title[128];
-	if (name.empty() && Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title))) {
-		name = title;
-	}
-	return name.empty() ? std::string("Kyty") : name;
 }
 
 // nps5 autocap: the display the window is on, from its NSScreen (objc runtime: no AppKit link
@@ -992,9 +1086,8 @@ bool QueryWindowScreen(SDL_Window* window, AutoCap::Screen& out) {
 
 void RefreshProgressTitle(SDL_Window* window, uint64_t now_ms) {
 	auto&      state = GetProgressTitle();
-	const auto text  = CompileProgress::ValidUtf8Title(
-	    CompileProgress::ComposeTitle(state.first_frame ? state.base : ProgressTitleName(),
-	                                  CompileProgress::Read(), state.first_frame));
+	const auto text  = CompileProgress::ValidUtf8Title(CompileProgress::ComposeTitle(
+	    state.base, CompileProgress::Read(), state.first_frame, now_ms));
 	if (!state.throttle.ShouldSet(now_ms, text)) {
 		return;
 	}
@@ -1124,12 +1217,23 @@ void WindowContext::RunBegin() {
 	if (g_run->progress_title) {
 		RefreshProgressTitle(window, SDL_GetTicks());
 	}
+	g_pad_thread.Start([](SDL_Event& event) {
+		// Same order as the window thread's ProcessEvent: a controller captured by a system dialog or keyboard never reaches the game.
+		if (FilterSystemOverlayInput(event)) return;
+		DispatchPadEvent(&event, static_cast<double>(event.common.timestamp) * 1.0e-9);
+	}, HostInputPollGamepad);
 }
 
 bool WindowContext::RunStep(int max_wait_ms) {
 	auto& r      = *g_run;
 	auto& script = r.script;
+	if (!loop.need_exit && HostQuit::Requested()) {
+		// A quit that did not come as an SDL event (hostQuit.h): the loop ends all the same.
+		LOGF("Event: quit (latched request)\n");
+		loop.need_exit = true;
+	}
 	if (loop.need_exit) {
+		HostQuit::MarkServed(); // a repeated Quit no longer falls back to the system's (the close-time saves run next)
 		return false;
 	}
 	// Refresh the title on the main thread without making presentation wait for it.
@@ -1138,8 +1242,7 @@ bool WindowContext::RunStep(int max_wait_ms) {
 	if (elapsed >= kTitleIntervalMs) {
 		const auto frames = loop.presented_frames.load(std::memory_order_relaxed);
 		if (frames != 0) {
-			UpdateTitle(frames, static_cast<double>(frames - r.title_frames) * 1000.0 /
-			                        static_cast<double>(elapsed));
+			UpdateTitle(static_cast<double>(frames - r.title_frames) * 1000.0 / static_cast<double>(elapsed));
 		}
 		r.title_time   = now;
 		r.title_frames = frames;
@@ -1228,6 +1331,7 @@ bool WindowContext::RunStep(int max_wait_ms) {
 }
 
 void WindowContext::RunEnd() {
+	g_pad_thread.Stop();
 	SDL_RemoveEventWatch(LiveResizeWatch, this);
 	g_run.reset();
 }
@@ -1343,9 +1447,41 @@ SDL_DisplayID BuiltinDisplayId() {
 #endif
 }
 
+// KEEL_HOST=1: the same placement through keel/host/screen.h (pure arithmetic, tests/keel/KeelScreenTests.cpp); only the display
+// queries and the SDL calls are here.
+void PlaceWindowKeel(SDL_Window* window, int w, int h) {
+	const auto spec = Keel::Host::ParseScreenSpec(std::getenv("NPS5_WINDOW_SCREEN"));
+	int            n   = 0;
+	SDL_DisplayID* ids = SDL_GetDisplays(&n);
+	const SDL_DisplayID builtin = spec.which == "builtin" ? BuiltinDisplayId() : 0;
+	const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+	std::vector<Keel::Host::Display> displays;
+	for (int i = 0; i < n && ids != nullptr; ++i) {
+		SDL_Rect usable {};
+		(void)SDL_GetDisplayUsableBounds(ids[i], &usable);
+		displays.push_back({{usable.x, usable.y, usable.w, usable.h}, ids[i] == builtin, ids[i] == primary});
+	}
+	SDL_free(ids);
+	const auto choice = Keel::Host::ChooseDisplay(spec, displays);
+	if (choice.ignored) LOGF("[window] ignoring NPS5_WINDOW_SCREEN=%s\n", std::getenv("NPS5_WINDOW_SCREEN"));
+	if (displays.empty() || displays[static_cast<size_t>(choice.index)].usable.w <= 0 || displays[static_cast<size_t>(choice.index)].usable.h <= 0) return;
+	const auto&  usable = displays[static_cast<size_t>(choice.index)].usable;
+	const int    slot   = TakeWindowSlot();
+	if (slot >= 0) g_window_slot = slot;
+	const auto placed = Keel::Host::PlaceRect(usable, w, h, Keel::Host::ParsePercent(std::getenv("NPS5_WINDOW_PERCENT")), spec.corner, slot);
+	SDL_SetWindowSize(window, placed.rect.w, placed.rect.h);
+	SDL_SetWindowPosition(window, placed.rect.x, placed.rect.y);
+	if (const char* t = std::getenv("NPS5_WINDOW_TOP"); t != nullptr && std::atoi(t) != 0) SDL_SetWindowAlwaysOnTop(window, true);
+	std::fprintf(stderr, "%s\n", Keel::Host::FormatPlacement(choice.index, choice.kind, placed).c_str());
+}
+
 // Applies the placement to a freshly created window of content size w x h. Logs '[window] display N
 // (builtin) at x,y size WxH'.
 void PlaceWindow(SDL_Window* window, int w, int h) {
+	if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		PlaceWindowKeel(window, w, h);
+		return;
+	}
 	std::string spec = "builtin:tl";
 	if (const char* v = std::getenv("NPS5_WINDOW_SCREEN"); v != nullptr && *v != '\0') spec = v;
 	std::string screen = spec;
@@ -1454,13 +1590,25 @@ static void WindowCreate(WindowContext& context) {
 	// Pad input (motion sensors above all) must not depend on the window's keyboard focus:
 	// padFocus.h.
 	(void)ApplyPadBackgroundInput();
+	// KEEL_HEADLESS=1 (replay over ssh, no WindowServer): SDL's dummy video driver, no window of the
+	// system. Only a renderer that draws without a surface (psm) starts then; it runs without
+	// presentation. Default: untouched.
+	const bool headless = HeadlessRequested(std::getenv("KEEL_HEADLESS"));
+	if (headless) {
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+	}
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}
 
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
-	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
+	// NPS5_WINDOW_SCREEN set + fullscreen: create the window windowed, place it on the chosen display, then enter
+	// fullscreen there (SDL_WINDOW_FULLSCREEN at creation goes to the primary display, ignoring the word).
+	const bool place_before_fullscreen =
+	    Config::FullscreenEnabled() && Keel::Host::PlaceBeforeFullscreen(std::getenv("NPS5_WINDOW_SCREEN"));
+	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled() && !place_before_fullscreen);
+	window_flags          = HeadlessWindowFlags(window_flags, headless);
 #if defined(__APPLE__)
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
 	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user
@@ -1486,21 +1634,26 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
-	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
+	// (the caption that the loop keeps until the first frame)
+	context.window = SDL_CreateWindow(CompileProgress::LoadingTitle(0).c_str(), width, height, window_flags);
 
 	if (context.window == nullptr) {
 		EXIT("%s\n", SDL_GetError());
 	}
 
 	RefreshDisplayLuminance(context.window);
-	if (Config::FullscreenEnabled()) {
+	if (Config::FullscreenEnabled() && !place_before_fullscreen) {
 		SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	} else {
 		PlaceWindow(context.window, width, height);
+		if (place_before_fullscreen && !SDL_SetWindowFullscreen(context.window, true)) {
+			LOGF("[window] fullscreen on the chosen display failed: %s\n", SDL_GetError());
+		}
 	}
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	MacosMenuInit(context.window);
+	MacosQuitInstall(); // Dock / Cmd+Q / app menu Quit end the loop like the close button (hostQuit.h)
 	context.UpdateIcon();
 }
 
@@ -1591,6 +1744,7 @@ void WindowRunEnd() {
 	auto       state = std::make_shared<State>();
 	const auto begin = std::chrono::steady_clock::now();
 	std::thread([&cache, state] {
+		Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Loader);
 		cache.Save();
 		{
 			std::lock_guard lock(state->mutex);
@@ -1625,6 +1779,7 @@ void WindowRunEnd() {
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		g_pad_thread.Stop();
 		MacosMenuShutdown();
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
@@ -1713,29 +1868,13 @@ void WindowContext::UpdateIcon() {
 	}
 }
 
-void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
-	static char title[128];
-	static char title_id[12];
-	static char app_ver[12];
-	static bool has_title = Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title));
-	static bool has_title_id =
-	    Loader::SystemContentParamSfoGetString("TITLE_ID", title_id, sizeof(title_id));
-	static bool has_app_ver =
-	    Loader::SystemContentParamSfoGetString("APP_VER", app_ver, sizeof(app_ver));
-	static const std::string processor_name = Common::GetSystemInfo().ProcessorName;
-
-	static constexpr auto build_type = KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release";
-
-	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
-	auto text = fmt::format(
-	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}", KYTY_BUILD_LABEL, build_type,
-	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
-	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
-	    device_name, processor_name, frame_num, current_fps);
-	if (const auto* limit = VideoOut::FrameLimitLabel()) {
-		text += fmt::format(" | FPS limit: {}", limit);
+void WindowContext::UpdateTitle(double current_fps) {
+	static const auto play = WindowTitle::Play(std::getenv("NPS5_VERSION"), std::getenv("NPS5_WINDOW_TITLE_NAME"));
+	auto              text = play;
+	if (WindowTitle::SpeedShown().load(std::memory_order_relaxed)) {
+		text += WindowTitle::Speed(current_fps, VideoOut::FrameLimitLabel());
 	}
-	// ASTROHYBRID_WINDOW_TITLE (default unset): a fixed window title instead of the diagnostic one.
+	// ASTROHYBRID_WINDOW_TITLE (default unset): a fixed window title instead.
 	static const char* fixed_title = std::getenv("ASTROHYBRID_WINDOW_TITLE");
 	if (fixed_title != nullptr && fixed_title[0] != '\0') {
 		text = fixed_title;

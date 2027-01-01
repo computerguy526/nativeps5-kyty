@@ -1,0 +1,12 @@
+// Functions on Kyty's Shader / ShaderRegister structures and the register defaults (declared in shader_family.h).
+KEEL_AGC_FN(AgcInit)
+KEEL_AGC_FN(AgcGetRegisterDefaults2)
+KEEL_AGC_FN(AgcGetRegisterDefaults2Internal)
+KEEL_AGC_FN(AgcGetFusedShaderSize)
+KEEL_AGC_FN(AgcFuseShaderHalves_0200)
+KEEL_AGC_FN(AgcFuseShaderHalves)
+KEEL_AGC_FN(AgcCreatePrimState)
+KEEL_AGC_FN(AgcUpdatePrimState)
+KEEL_AGC_FN(AgcGetGsOversubscription)
+KEEL_AGC_FN(AgcCreateInterpolantMapping)
+KEEL_AGC_FN(AgcCreateInterpolantMapping2)

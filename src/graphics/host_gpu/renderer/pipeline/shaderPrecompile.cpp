@@ -15,6 +15,7 @@
 #include <system_error>
 #include <utility>
 #include <xxhash.h>
+#include <zstd.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -244,7 +245,21 @@ void ShaderJournal::Load() {
 				const std::span<const uint8_t> payload(file.data() + position + RecordHeaderBytes,
 				                                       static_cast<size_t>(payload_size));
 				if (XXH3_64bits(payload.data(), payload.size()) != checksum) break;
-				Cursor cursor(payload);
+				std::vector<uint8_t>     inflated;
+				std::span<const uint8_t> body = payload;
+				if (kind == RecordSourceZ || kind == RecordMergedSourceZ) {
+					const auto size = ZSTD_getFrameContentSize(payload.data(), payload.size());
+					if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR || size > (1ull << 30)) break;
+					inflated.resize(static_cast<size_t>(size));
+					if (ZSTD_decompress(inflated.data(), inflated.size(), payload.data(), payload.size()) != size) break;
+					body = inflated;
+					kind = kind == RecordSourceZ ? RecordSource : RecordMergedSource;
+				}
+				if (kind == RecordSource || kind == RecordMergedSource) {
+					m_stats.source_raw_bytes += body.size();
+					m_stats.source_file_bytes += payload.size();
+				}
+				Cursor cursor(body);
 				if (kind == RecordSource || kind == RecordMergedSource) {
 					Source source;
 					source.stage                   = cursor.Get<uint32_t>();
@@ -401,7 +416,23 @@ void ShaderJournal::Record(Source source, uint32_t push_data_cursor,
 		id = m_next_source++;
 		m_known.push_back(IdentityOf(source));
 		m_by_digest.emplace(digest, id);
-		AppendRecord(records, source.back_code.empty() ? RecordSource : RecordMergedSource, encoded);
+		const bool merged = !source.back_code.empty();
+		m_stats.source_raw_bytes += encoded.size();
+		if (m_settings.compress) {
+			std::vector<uint8_t> packed(ZSTD_compressBound(encoded.size()));
+			const auto           n = ZSTD_compress(packed.data(), packed.size(), encoded.data(), encoded.size(), 6);
+			if (ZSTD_isError(n) == 0) {
+				packed.resize(n);
+				m_stats.source_file_bytes += packed.size();
+				AppendRecord(records, merged ? RecordMergedSourceZ : RecordSourceZ, packed);
+			} else {
+				m_stats.source_file_bytes += encoded.size();
+				AppendRecord(records, merged ? RecordMergedSource : RecordSource, encoded);
+			}
+		} else {
+			m_stats.source_file_bytes += encoded.size();
+			AppendRecord(records, merged ? RecordMergedSource : RecordSource, encoded);
+		}
 		m_stats.recorded_sources++;
 	}
 	const auto entry_digest = EntryDigest(id, push_data_cursor, specialization);

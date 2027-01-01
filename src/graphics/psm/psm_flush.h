@@ -62,6 +62,29 @@ struct FlushQuestion {
 	return q.lazy > 0 && q.hold > 0 && (q.wanted || q.backlog < static_cast<uint64_t>(q.hold));
 }
 
+// NPS5_PSM_FLUSH_DRY=<draws> (or turns of 200 frames, "0,300"; off by default): the GPU has run dry while the CPU records. A
+// pass of thousands of draws goes to the GPU only when all of them are recorded, and what the CPU then waits for (a value that
+// the game's packets read) is behind all of it. With the word what is recorded goes as soon as the GPU has nothing left
+// and there are this many draws of it, also in the middle of a pass: that costs a store and a load of its targets, and a
+// GPU that has nothing else to do. Asked by the thread that records, before a draw of which nothing is recorded yet.
+class FlushDry {
+public:
+	// A draw is about to be recorded into tick `tick`; backlog(): committed and not done. True: commit first.
+	template <typename F>
+	[[nodiscard]] bool BeforeDraw(uint64_t tick, int64_t least, F&& backlog) {
+		if (tick != m_tick) {
+			m_tick  = tick;
+			m_draws = 0;
+		}
+		const auto recorded = m_draws++;
+		// (Every draw would do; the question costs a look at what the GPU's threads write.)
+		return least > 0 && recorded >= static_cast<uint64_t>(least) && recorded % 16u == 0 && backlog() == 0;
+	}
+
+private:
+	uint64_t m_tick = 0, m_draws = 0;
+};
+
 // NPS5_PSM_FLUSH_HOLD=<n>, or a list "0,3,5": one after the other in turns of 200 frames, to measure them
 // in one run.
 struct FlushWord {

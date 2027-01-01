@@ -3,12 +3,14 @@
 
 #include "graphics/psm/psm_upscale.h"
 
+#include "graphics/dump_io.h"
 #include "graphics/host_gpu/renderer/sharpenLogic.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_present_scale.h"
 #include "graphics/psm/psm_scaler.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
@@ -24,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -46,7 +49,8 @@ struct State {
 	uint64_t       input_hash  = 0;
 	int            input_index = -1;
 	uint64_t       input_draws = 0, input_skips = 0;
-	TextureRef     input_ref; // what the next pixel stage reads at input_slot; .texture nil: nothing
+	TextureRef     input_ref; // what the next pixel stage (of hook_hash) reads at input_slot; .texture nil: nothing
+	uint64_t       hook_hash = 0;
 	uint32_t       input_slot = 0;
 	id<MTLTexture> view       = nil; // input_ref.texture: a view of the scaled image
 	id<MTLTexture> view_of    = nil;
@@ -55,12 +59,22 @@ struct State {
 	TitlePass    title;
 	bool         titles = false; // a word asks for something at it
 	TitleHistory history;
+	TitleChanges changes;
 	bool         pending = false;   // the draw being made is to be sharpened ...
 	SurfaceDesc  pending_target;    // ... here
 	__weak id<MTLTexture> sharpened = nil;
 	bool         feedback = false;  // the pass reads what it drew last: never sharpened
 	uint64_t     title_sharpened = 0, title_scaled = 0, title_failed = 0, last_title = 0;
 	const char*  title_failure = "";
+	// NPS5_PSM_METALFX_4K.
+	FullMode       full_mode = FullMode::Off;
+	FullSize       full;
+	bool           full_refused = false, full_last = false; // full_last: the last picture was made at the screen's size
+	id<MTLTexture> detail = nil, small = nil; // this frame's: the scene at the screen's size, and what its effects were given
+	uint64_t       full_draws = 0, last_full = 0;
+	// NPS5_PSM_METALFX_JITTER.
+	bool           jitter = false;
+	SceneJitter    scene;
 	struct DepthOf { // the depth plane a colour target was drawn with
 		uint64_t color = 0, depth = 0;
 	};
@@ -70,6 +84,19 @@ struct State {
 	// statistics
 	uint64_t last_ns = 0, last_scaled = 0, last_skipped = 0, last_kept = 0, last_failed = 0, last_input = 0;
 	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+	// Render sizes of the evaluations since the last report (dynamic resolution: KYTY_EOP_TIMESTAMPS=cbtime): size -> count.
+	std::array<std::pair<uint32_t, uint32_t>, 8> sizes {};
+	void NoteSize(uint32_t w, uint32_t h) {
+		const uint32_t key = (w << 16u) | (h & 0xffffu);
+		for (auto& [k, n]: sizes) {
+			if (n == 0 || k == key) {
+				k = key;
+				n++;
+				return;
+			}
+		}
+		sizes.back() = {0xffffffffu, sizes.back().second + 1}; // "other"
+	}
 	explicit State(const UeSettings& settings): adapter(settings) {}
 };
 State* g_state = nullptr; // set by Init, never freed
@@ -165,7 +192,7 @@ void Report(State& s) {
 	const auto& a     = s.adapter;
 	const auto  stats = Scaler::GetStats();
 	PSM_LOG("metalfx 10 s: scaled %llu (%ux%u -> %ux%u), title passes left out %llu, run %llu, failed %llu%s%s | "
-	        "input draws %llu | own pass scaled %llu failed %llu%s%s | sharpened %llu resets %llu | %u scalers %u "
+	        "input draws %llu | own pass scaled %llu failed %llu%s%s, for the screen %llu | sharpened %llu resets %llu | %u scalers %u "
 	        "textures %.1f MiB",
 	        static_cast<unsigned long long>(a.scaled - s.last_scaled), s.in_w, s.in_h, s.out_w, s.out_h,
 	        static_cast<unsigned long long>(a.skipped - s.last_skipped),
@@ -175,9 +202,24 @@ void Report(State& s) {
 	        static_cast<unsigned long long>(s.input_draws - s.last_input),
 	        static_cast<unsigned long long>(s.title_scaled - s.last_title),
 	        static_cast<unsigned long long>(s.title_failed), s.title_failed != 0 ? ": " : "", s.title_failure,
+	        static_cast<unsigned long long>(s.full_draws - s.last_full),
 	        static_cast<unsigned long long>(stats.sharpened),
 	        static_cast<unsigned long long>(stats.resets), stats.scalers, stats.textures,
 	        static_cast<double>(stats.bytes) / 1048576.0);
+	if (s.sizes[0].second != 0 && s.sizes[1].second != 0) { // more than one render size in the window
+		char   text[256] = "";
+		size_t at        = 0;
+		for (const auto& [k, n]: s.sizes) {
+			if (n != 0 && at < sizeof(text)) {
+				at += static_cast<size_t>(k == 0xffffffffu ? std::snprintf(text + at, sizeof(text) - at, " other %u", n)
+				                                           : std::snprintf(text + at, sizeof(text) - at, " %ux%u %u", k >> 16u, k & 0xffffu, n));
+			}
+		}
+		PSM_LOG("metalfx 10 s render sizes:%s", text);
+	} else if (s.sizes[0].second != 0) {
+		PSM_LOG("metalfx 10 s render sizes: %ux%u %u", s.sizes[0].first >> 16u, s.sizes[0].first & 0xffffu, s.sizes[0].second);
+	}
+	s.sizes        = {};
 	s.last_ns      = now;
 	s.last_scaled  = a.scaled;
 	s.last_skipped = a.skipped;
@@ -185,6 +227,7 @@ void Report(State& s) {
 	s.last_failed  = a.failed;
 	s.last_input   = s.input_draws;
 	s.last_title   = s.title_scaled;
+	s.last_full    = s.full_draws;
 }
 
 // The dispatch hook (psm_compute): true = the dispatch is not recorded.
@@ -212,6 +255,8 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 			image.w   = static_cast<uint32_t>(ref.base.width);
 			image.h   = static_cast<uint32_t>(ref.base.height);
 			image.cls = ClassOf(ref.base);
+			image.format  = static_cast<uint32_t>(ref.base.pixelFormat);
+			image.written = info.info.images[i].written;
 			s.held.push_back(ref.base);
 		}
 		images.push_back(image);
@@ -252,6 +297,7 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 	scale.output         = texture(job.output);
 	scale.in_w           = job.frame.in_w;
 	scale.in_h           = job.frame.in_h;
+	scale.content        = job.content;
 	scale.depth_reversed = job.depth_reversed;
 	scale.reset          = job.reset;
 	scale.auto_exposure  = s.adapter.Settings().auto_exposure;
@@ -274,12 +320,34 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 		for (id<MTLTexture> t: {scale.color, scale.depth, scale.motion, scale.output}) {
 			NoteSampled(t); // a pending fast clear of it first
 		}
+		id<MTLTexture> second = job.second != 0 ? texture(job.second) : nil;
+		if (second != nil) {
+			NoteSampled(second);
+		}
 		EndEncoders();
 		ok = Scaler::Temporal(CommandBuffer(), scale);
+		if (ok && second != nil) {
+			[BlitEncoder() copyFromTexture:scale.output
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(scale.output.width, scale.output.height, 1)
+			                     toTexture:second
+			              destinationSlice:0
+			              destinationLevel:0
+			             destinationOrigin:MTLOriginMake(0, 0, 0)];
+			static bool logged = false;
+			if (!logged) {
+				logged = true;
+				PSM_LOG("metalfx: upscaler shader %016llx writes its picture twice: so does the scaler",
+				        static_cast<unsigned long long>(info.shader_hash));
+			}
+		}
 	}
 	s.adapter.Done(flip, ok);
 	s.in_w  = job.frame.in_w;
 	s.in_h  = job.frame.in_h;
+	s.NoteSize(s.in_w, s.in_h);
 	s.out_w = job.frame.out_w;
 	s.out_h = job.frame.out_h;
 	Report(s);
@@ -289,7 +357,7 @@ bool OnDispatch(const IR::CompiledShaderInfo& info, const IR::ResourceSnapshot& 
 // The image hook (psm_bind): the scaled image in place of the scene image.
 bool OnImage(const IR::CompiledShaderInfo& info, uint32_t index, TextureRef& ref) {
 	auto& s = *g_state;
-	if (s.input_ref.texture == nil || index != s.input_slot || info.shader_hash != s.input_hash ||
+	if (s.input_ref.texture == nil || index != s.input_slot || info.shader_hash != s.hook_hash ||
 	    info.stage != ShaderType::Pixel) {
 		return false;
 	}
@@ -317,6 +385,7 @@ bool DrawActive() noexcept {
 
 static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
                       const PassInfo& pass);
+static void FullDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources, const PassInfo& pass);
 
 // The 2D texture behind image `i` of a draw; nil: none, or not one.
 static id<MTLTexture> ImageOf(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
@@ -330,11 +399,126 @@ static id<MTLTexture> ImageOf(const IR::CompiledShaderInfo& pixel, const IR::Res
 	           : ref.base;
 }
 
+// NPS5_PSM_MFX_DIRECT=1 (off): the title's upscale target gets ShaderWrite for good (WidenTarget; its lossless
+// compression goes), so that MetalFX writes it itself: no scratch output and no copy into the target (psm_scaler After).
+// The same picture bit for bit (psmpass-2026-12-12: work/psmetal/psmpass/mfxval.mm on captured inputs).
+static bool MfxDirect() {
+	static const bool on = EnvBool("NPS5_PSM_MFX_DIRECT", false);
+	return on;
+}
+
+// NPS5_PSM_MFX_CAPTURE=<dir>[,<frames>[,<skip>]] (off; diagnosis, local runs only, never a release): the inputs and
+// settings of the temporal scaler for <frames> (16) evaluations after <skip> (600): <dir>/mfx<k>.{color,depth,motion}
+// raw texels (whole textures, rows tight) and one line of mfx<k>.txt. Game data: the directory stays on the machine.
+struct MfxCapture {
+	std::string dir;
+	uint32_t    frames = 0, skip = 0, seen = 0;
+	bool        on     = false;
+};
+static MfxCapture& Capture() {
+	static MfxCapture c = [] {
+		MfxCapture   out;
+		const char* word = std::getenv("NPS5_PSM_MFX_CAPTURE");
+		if (word == nullptr || *word == '\0') {
+			return out;
+		}
+		std::string w = word;
+		const auto  a = w.find(',');
+		out.dir       = w.substr(0, a);
+		out.frames    = 16;
+		out.skip      = 600;
+		if (a != std::string::npos) {
+			out.frames = static_cast<uint32_t>(std::strtoul(w.c_str() + a + 1, nullptr, 10));
+			if (const auto b = w.find(',', a + 1); b != std::string::npos) {
+				out.skip = static_cast<uint32_t>(std::strtoul(w.c_str() + b + 1, nullptr, 10));
+			}
+		}
+		out.on = !out.dir.empty() && out.frames > 0;
+		PSM_LOG("metalfx: capture of %u evaluations after %u into %s", out.frames, out.skip, out.dir.c_str());
+		return out;
+	}();
+	return c;
+}
+static uint32_t TexelBytes(MTLPixelFormat f) {
+	switch (f) {
+		case MTLPixelFormatRGBA16Float:
+		case MTLPixelFormatRG32Float: return 8;
+		case MTLPixelFormatRGBA32Float: return 16;
+		case MTLPixelFormatDepth16Unorm:
+		case MTLPixelFormatR16Float: return 2;
+		case MTLPixelFormatRG16Float:
+		case MTLPixelFormatRG11B10Float:
+		case MTLPixelFormatRGBA8Unorm:
+		case MTLPixelFormatBGRA8Unorm:
+		case MTLPixelFormatRGB10A2Unorm:
+		case MTLPixelFormatR32Float:
+		case MTLPixelFormatDepth32Float: return 4;
+		default: return 0;
+	}
+}
+// Before the scaler is encoded: copies of its inputs, written out when the GPU has made them.
+static void CaptureInputs(const Scaler::TemporalJob& job, id<MTLTexture> output) {
+	auto& c = Capture();
+	if (!c.on || c.seen++ < c.skip || c.seen > c.skip + c.frames) {
+		return;
+	}
+	const uint32_t k = c.seen - c.skip - 1;
+	id<MTLTexture> textures[3] {job.color, job.depth, job.motion};
+	id<MTLBuffer>  buffers[3] {};
+	for (int i = 0; i < 3; i++) {
+		const uint32_t bytes = TexelBytes(textures[i].pixelFormat);
+		if (bytes == 0) {
+			PSM_LOG("metalfx: capture: format %lu has no size here; nothing captured", (unsigned long)textures[i].pixelFormat);
+			c.on = false;
+			return;
+		}
+		buffers[i] = [Device() newBufferWithLength:uint64_t {bytes} * textures[i].width * textures[i].height
+		                                   options:MTLResourceStorageModeShared];
+		if (buffers[i] == nil) {
+			return;
+		}
+		[BlitEncoder() copyFromTexture:textures[i]
+		                   sourceSlice:0
+		                   sourceLevel:0
+		                  sourceOrigin:MTLOriginMake(0, 0, 0)
+		                    sourceSize:MTLSizeMake(textures[i].width, textures[i].height, 1)
+		                      toBuffer:buffers[i]
+		             destinationOffset:0
+		        destinationBytesPerRow:uint64_t {bytes} * textures[i].width
+		      destinationBytesPerImage:uint64_t {bytes} * textures[i].width * textures[i].height];
+	}
+	EndEncoders();
+	char line[640];
+	std::snprintf(line, sizeof(line),
+	              "k %u flip %llu color %lu %lux%lu depth %lu %lux%lu motion %lu %lux%lu output %lu %lux%lu usage 0x%lx in %ux%u "
+	              "jitter %.9g %.9g mv_scale %.9g %.9g mv_bias %.9g %.9g reversed %d exposure %d reset %d\n",
+	              k, static_cast<unsigned long long>(Flip()), (unsigned long)job.color.pixelFormat, (unsigned long)job.color.width,
+	              (unsigned long)job.color.height, (unsigned long)job.depth.pixelFormat, (unsigned long)job.depth.width,
+	              (unsigned long)job.depth.height, (unsigned long)job.motion.pixelFormat, (unsigned long)job.motion.width,
+	              (unsigned long)job.motion.height, (unsigned long)output.pixelFormat, (unsigned long)output.width,
+	              (unsigned long)output.height, (unsigned long)output.usage, job.in_w, job.in_h, static_cast<double>(job.jitter[0]),
+	              static_cast<double>(job.jitter[1]), static_cast<double>(job.mv_scale[0]), static_cast<double>(job.mv_scale[1]),
+	              static_cast<double>(job.mv_bias[0]), static_cast<double>(job.mv_bias[1]), job.depth_reversed ? 1 : 0,
+	              job.auto_exposure ? 1 : 0, job.reset ? 1 : 0);
+	const std::string base = c.dir + "/mfx" + std::to_string(k), text = line;
+	id<MTLBuffer> b0 = buffers[0], b1 = buffers[1], b2 = buffers[2];
+	[CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+		const char* names[3] {".color", ".depth", ".motion"};
+		id<MTLBuffer> list[3] {b0, b1, b2};
+		for (int i = 0; i < 3; i++) {
+			DumpIo::WriteFile(base + names[i], list[i].contents, list[i].length);
+		}
+		DumpIo::WriteFile(base + ".txt", text.data(), text.size());
+	}];
+}
+
 // A draw of the title's own upscale pass. True: MetalFX has made it.
 static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
                       const IR::ResourceSnapshot& resources, const PassInfo& pass) {
 	auto&       s    = *g_state;
 	const auto& mode = s.adapter.Settings().mode;
+	const SceneJitter drawn = s.scene; // what this frame's scene was drawn with
+	s.scene.Stop();
 	if (!pass.color[0].bound) {
 		return false;
 	}
@@ -360,6 +544,12 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		Report(s);
 		return false;
 	};
+	if (uint32_t frames = 0; constants && s.changes.Observe(frame, action == TitleAction::Scale, frames)) {
+		PSM_LOG("metalfx: flip %llu: the title's upscale pass %ux%u -> %ux%u, %s%s%s (%u frames of the last way)",
+		        static_cast<unsigned long long>(Flip()), frame.in_w, frame.in_h, frame.out_w, frame.out_h,
+		        action == TitleAction::Scale ? "by MetalFX" : why != nullptr ? why : "its own", frame.cut ? ", camera cut" : "",
+		        frame.motion ? "" : ", no motion", frames);
+	}
 	if (why != nullptr) {
 		return fail(why);
 	}
@@ -384,6 +574,14 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 	    output.width != frame.out_w || output.height != frame.out_h) {
 		return fail("the sizes do not fit");
 	}
+	if (MfxDirect() && (output.usage & MTLTextureUsageShaderWrite) == 0) {
+		id<MTLTexture> wide = WidenTarget(target, MTLTextureUsageShaderWrite);
+		PSM_LOG("metalfx: the title's target %lux%lu takes MetalFX's output itself%s", (unsigned long)output.width,
+		        (unsigned long)output.height, wide != nil && (wide.usage & MTLTextureUsageShaderWrite) != 0 ? "" : ": NOT made");
+		if (wide != nil) {
+			output = wide;
+		}
+	}
 	const bool temporal = mode == MetalFx::Mode::Temporal;
 	if (temporal) {
 		ShaderTextureResource t {};
@@ -402,13 +600,20 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		NoteSampled(t); // a pending fast clear of it first (nil: nothing)
 	}
 	EndEncoders();
-	bool ok = false;
+	bool           ok   = false;
+	id<MTLTexture> full = nil; // the scene at the screen's size
+	s.detail = s.small = nil;
+	if (uint32_t w = 0, h = 0; temporal && s.full_mode == FullMode::Temporal && !s.full_refused &&
+	                           s.full.Full(frame.in_w, frame.in_h, frame.out_w, frame.out_h, w, h)) {
+		full = Scaler::Scratch(output.pixelFormat, w, h,
+		                       MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget, 5);
+	}
 	if (temporal) {
 		Scaler::TemporalJob job;
 		job.color  = color;
 		job.depth  = depth;
 		job.motion = motion;
-		job.output = output;
+		job.output = full != nil ? full : output;
 		job.in_w   = frame.in_w;
 		job.in_h   = frame.in_h;
 		const auto& settings = s.adapter.Settings();
@@ -416,14 +621,21 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		// Jitter in input pixels; motion in UV, previous = uv - motion, with both frames' jitter in it.
 		job.jitter[0]   = settings.jitter_sign * frame.jitter[0] * w;
 		job.jitter[1]   = settings.jitter_sign * frame.jitter[1] * h;
+		if (float move[2] {}; drawn.Of(frame.in_w, frame.in_h, move)) { // (the motion vectors know nothing of it)
+			job.jitter[0] += move[0];
+			job.jitter[1] += move[1];
+		}
 		job.mv_scale[0] = -settings.mv_sign * w;
 		job.mv_scale[1] = -settings.mv_sign * h;
 		job.mv_bias[0]  = frame.jitter[0] - frame.jitter[2];
 		job.mv_bias[1]  = frame.jitter[1] - frame.jitter[3];
 		job.depth_reversed = settings.depth_reversed;
 		job.auto_exposure  = settings.auto_exposure;
-		job.reset          = s.history.Observe(frame);
-		ok                 = Scaler::Temporal(CommandBuffer(), job);
+		job.reset          = s.history.Observe(frame) || s.full_last != (full != nil); // (another scaler than the last)
+		s.full_last        = full != nil;
+		job.sharpen        = full != nil ? s.sharpen : 0.0f;
+		CaptureInputs(job, output);
+		ok                 = Scaler::Temporal(CommandBuffer(), job) && (full == nil || Scaler::Shrink(CommandBuffer(), full, output));
 	} else {
 		Scaler::SpatialJob job;
 		job.color  = color;
@@ -433,7 +645,19 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		ok         = Scaler::Spatial(CommandBuffer(), job);
 	}
 	if (!ok) {
+		s.full_refused = s.full_refused || full != nil; // (the next frame without it)
 		return fail("MetalFX refused");
+	}
+	if (s.full_mode != FullMode::Off) {
+		s.full.Drawn(frame.out_w, frame.out_h);
+		if (full != nil) {
+			s.detail = full;
+			s.small  = output;
+		}
+	}
+	if (temporal && s.jitter) {
+		s.scene = drawn;
+		s.scene.Next(frame.in_w, frame.in_h, full != nil ? static_cast<uint32_t>(full.width) : frame.out_w);
 	}
 	MarkTargetWritten(target.address);
 	if (s.title_scaled++ == 0) {
@@ -442,6 +666,10 @@ static bool TitleDraw(TitleLayout layout, const IR::CompiledShaderInfo& pixel,
 		        frame.in_w, frame.in_h, frame.out_w, frame.out_h);
 	}
 	s.in_w = frame.in_w, s.in_h = frame.in_h, s.out_w = frame.out_w, s.out_h = frame.out_h;
+	s.NoteSize(s.in_w, s.in_h);
+	if (full != nil) {
+		s.out_w = static_cast<uint32_t>(full.width), s.out_h = static_cast<uint32_t>(full.height);
+	}
 	Report(s);
 	return true;
 }
@@ -486,6 +714,9 @@ bool BeforeDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot&
 	if (const auto layout = s.title.Of(pixel.shader_hash); layout != TitleLayout::None) {
 		return TitleDraw(layout, pixel, resources, pass);
 	}
+	if (s.full_mode != FullMode::Off && s.full.Waiting()) {
+		FullDraw(pixel, resources, pass);
+	}
 	if (s.adapter.Settings().mode == MetalFx::Mode::Temporal) {
 		NoteTargets(s, pass);
 	}
@@ -512,6 +743,120 @@ void AfterDraw() {
 	Report(s);
 }
 
+// The 2D colour images of a draw, at most 16, as they are bound; .base nil: another image.
+static size_t FlatImages(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources, TextureRef (&refs)[16]) {
+	const auto count = std::min<size_t>({pixel.info.images.size(), resources.images.size(), 16});
+	for (size_t i = 0; i < count; i++) {
+		const auto& image = pixel.info.images[i];
+		if (image.written || image.mip_mode == IR::ImageMipMode::Dynamic) {
+			continue;
+		}
+		refs[i]          = GetTexture(image, resources.images[i].dwords.data());
+		id<MTLTexture> t = refs[i].base;
+		if (refs[i].null || t == nil || t.textureType != MTLTextureType2D || t.sampleCount != 1 ||
+		    ClassOf(t) == ImageClass::Depth) {
+			refs[i].base = nil;
+		}
+	}
+	return count;
+}
+
+// The draw about to be made reads `scaled` in place of its image `slot`, which is bound as `ref`.
+static bool HookImage(State& s, uint64_t hash, uint32_t slot, const TextureRef& ref, id<MTLTexture> scaled) {
+	ResidentScratch(scaled);
+	// As the binding's own view: its component selects, and its sRGB or plain twin of the format.
+	const auto like = ref.texture.swizzle;
+	if (s.view == nil || s.view_of != scaled || s.view.pixelFormat != ref.texture.pixelFormat ||
+	    s.view.textureType != ref.texture.textureType ||
+	    std::memcmp(&s.view_swizzle, &like, sizeof(like)) != 0) {
+		if (s.view != nil) {
+			Sync::DeferOperation([old = s.view] { (void)old; }); // frames on the GPU read it
+		}
+		s.view_of      = scaled;
+		s.view_swizzle = like;
+		s.view         = [scaled newTextureViewWithPixelFormat:ref.texture.pixelFormat
+		                                           textureType:ref.texture.textureType
+		                                                levels:NSMakeRange(0, 1)
+		                                                slices:NSMakeRange(0, 1)
+		                                               swizzle:like];
+		PSM_LOG("metalfx: shader %016llx: image %u scaled %lux%lu -> %lux%lu before the draw%s",
+		        static_cast<unsigned long long>(hash), slot, static_cast<unsigned long>(ref.base.width),
+		        static_cast<unsigned long>(ref.base.height), static_cast<unsigned long>(scaled.width),
+		        static_cast<unsigned long>(scaled.height), s.view == nil ? " (no view: left out)" : "");
+	}
+	if (s.view == nil) {
+		return false;
+	}
+	s.input_ref.texture     = s.view;
+	s.input_ref.resource_id = s.view.gpuResourceID._impl;
+	s.input_ref.base        = scaled;
+	s.input_ref.null        = false;
+	s.input_ref.target      = false; // the scaler's own fences order it
+	s.input_ref.stable      = false;
+	s.input_slot            = slot;
+	s.hook_hash             = hash;
+	return true;
+}
+
+// NPS5_PSM_METALFX_4K: the draw that brings the title's picture to the screen gets it at the screen's size.
+static void FullDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources, const PassInfo& pass) {
+	auto& s = *g_state;
+	if (pass.color_mask == 0 || (pass.color_mask & (pass.color_mask - 1)) != 0) {
+		return;
+	}
+	const auto& target = pass.color[static_cast<size_t>(__builtin_ctz(pass.color_mask))].surface;
+	if (!s.full.Larger(target.width, target.height)) {
+		return;
+	}
+	TextureRef   refs[16] {};
+	PictureImage images[16] {};
+	const auto   count = FlatImages(pixel, resources, refs);
+	for (size_t i = 0; i < count; i++) {
+		if (id<MTLTexture> t = refs[i].base; t != nil) {
+			images[i] = {static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height), ClassOf(t) == ImageClass::HdrColor};
+		}
+	}
+	const int pick = s.full.Pick({images, count}, target.width, target.height);
+	if (pick < 0) {
+		return;
+	}
+	s.full.Found(target.width, target.height);
+	const auto&    ref    = refs[pick];
+	id<MTLTexture> detail = s.detail, small = s.small;
+	s.detail = s.small = nil;
+	if (s.full_mode == FullMode::Temporal &&
+	    (detail == nil || detail.width != target.width || detail.height != target.height)) {
+		return; // (the next frame's is of this size)
+	}
+	id<MTLTexture> scaled = Scaler::Scratch(
+	    ref.base.pixelFormat, target.width, target.height,
+	    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget, 6);
+	if (scaled == nil) {
+		return;
+	}
+	NoteSampled(ref.base);
+	EndEncoders();
+	bool ok = false;
+	if (s.full_mode == FullMode::Temporal) {
+		Scaler::DetailJob job;
+		job.detail  = detail;
+		job.small   = small;
+		job.changed = ref.base;
+		job.output  = scaled;
+		ok          = Scaler::Detail(CommandBuffer(), job);
+	} else {
+		Scaler::SpatialJob job;
+		job.color  = ref.base;
+		job.output = scaled;
+		job.in_w   = static_cast<uint32_t>(ref.base.width);
+		job.in_h   = static_cast<uint32_t>(ref.base.height);
+		ok         = Scaler::Spatial(CommandBuffer(), job);
+	}
+	if (ok && HookImage(s, pixel.shader_hash, static_cast<uint32_t>(pick), ref, scaled)) {
+		s.full_draws++;
+	}
+}
+
 static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSnapshot& resources,
                       const PassInfo& pass) {
 	auto& s = *g_state;
@@ -523,19 +868,11 @@ static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSna
 	const auto&          target = pass.color[static_cast<size_t>(__builtin_ctz(pass.color_mask))].surface;
 	MetalFx::ImageExtent extents[16] {};
 	TextureRef           refs[16] {};
-	const auto           count = std::min<size_t>({pixel.info.images.size(), resources.images.size(), 16});
+	const auto           count = FlatImages(pixel, resources, refs);
 	for (size_t i = 0; i < count; i++) {
-		const auto& image = pixel.info.images[i];
-		if (image.written || image.mip_mode == IR::ImageMipMode::Dynamic) {
-			continue;
+		if (id<MTLTexture> t = refs[i].base; t != nil) {
+			extents[i] = {static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height), true};
 		}
-		refs[i]          = GetTexture(image, resources.images[i].dwords.data());
-		id<MTLTexture> t = refs[i].base;
-		if (refs[i].null || t == nil || t.textureType != MTLTextureType2D || t.sampleCount != 1 ||
-		    ClassOf(t) == ImageClass::Depth) {
-			continue;
-		}
-		extents[i] = {static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height), true};
 	}
 	const int pick = MetalFx::PickInputImage(extents, count, target.width, target.height, s.input_index);
 	if (pick < 0 || extents[pick].width > s.adapter.Settings().max_in_w) {
@@ -561,36 +898,9 @@ static void InputDraw(const IR::CompiledShaderInfo& pixel, const IR::ResourceSna
 	if (!Scaler::Spatial(CommandBuffer(), job)) {
 		return;
 	}
-	ResidentScratch(scaled);
-	// As the binding's own view: its component selects, and its sRGB or plain twin of the format.
-	const auto like = ref.texture.swizzle;
-	if (s.view == nil || s.view_of != scaled || s.view.pixelFormat != ref.texture.pixelFormat ||
-	    s.view.textureType != ref.texture.textureType ||
-	    std::memcmp(&s.view_swizzle, &like, sizeof(like)) != 0) {
-		if (s.view != nil) {
-			Sync::DeferOperation([old = s.view] { (void)old; }); // frames on the GPU read it
-		}
-		s.view_of      = scaled;
-		s.view_swizzle = like;
-		s.view         = [scaled newTextureViewWithPixelFormat:ref.texture.pixelFormat
-		                                           textureType:ref.texture.textureType
-		                                                levels:NSMakeRange(0, 1)
-		                                                slices:NSMakeRange(0, 1)
-		                                               swizzle:like];
-		PSM_LOG("metalfx: shader %016llx: image %d scaled %ux%u -> %ux%u before the draw%s",
-		        static_cast<unsigned long long>(pixel.shader_hash), pick, job.in_w, job.in_h,
-		        target.width, target.height, s.view == nil ? " (no view: left out)" : "");
-	}
-	if (s.view == nil) {
+	if (!HookImage(s, pixel.shader_hash, static_cast<uint32_t>(pick), ref, scaled)) {
 		return;
 	}
-	s.input_ref.texture     = s.view;
-	s.input_ref.resource_id = s.view.gpuResourceID._impl;
-	s.input_ref.base        = scaled;
-	s.input_ref.null        = false;
-	s.input_ref.target      = false; // the scaler's own fences order it
-	s.input_ref.stable      = false;
-	s.input_slot            = static_cast<uint32_t>(pick);
 	s.input_draws++;
 	Report(s);
 }
@@ -603,6 +913,54 @@ static std::atomic<MetalFx::Mode>& ModeNow() {
 static std::atomic<bool> g_mode_changed {false}, g_forget {false}; // what FrameEnd has to do
 
 // Everything the words and this mode ask for; the recording thread, between two frames.
+static void InitScaler() {
+	const Scaler::Order order {.blit_begin    = Sync::OnBlitEncoderBegin,
+	                           .blit_end      = Sync::OnBlitEncoderEnd,
+	                           .compute_begin = Sync::OnComputeEncoderBegin,
+	                           .compute_end   = Sync::OnComputeEncoderEnd,
+	                           .render_begin  = Sync::OnRenderEncoderBegin,
+	                           .render_end    = Sync::OnRenderEncoderEnd};
+	Scaler::Init(Device(), order);
+}
+
+id<MTLTexture> ForPresent(id<MTLTexture> picture, uint32_t w, uint32_t h) {
+	static const auto mode = PresentScale::Parse(std::getenv("NPS5_PSM_PRESENT_MFX"));
+	if (picture == nil || !PresentScale::Wanted(mode, static_cast<uint32_t>(picture.width), static_cast<uint32_t>(picture.height), w, h)) {
+		return picture;
+	}
+	static bool ready = false;
+	if (!ready) {
+		InitScaler();
+		ready = true;
+	}
+	if (!Scaler::SupportsSpatial()) {
+		return picture;
+	}
+	// slot 3: the present's own (slot 2 is KYTY_METALFX_PASS input's)
+	id<MTLTexture> scaled = Scaler::Scratch(picture.pixelFormat, w, h,
+	                                        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget, 3);
+	if (scaled == nil) {
+		return picture;
+	}
+	Scaler::SpatialJob job;
+	job.color  = picture;
+	job.output = scaled;
+	job.in_w   = static_cast<uint32_t>(picture.width);
+	job.in_h   = static_cast<uint32_t>(picture.height);
+	if (!Scaler::Spatial(CommandBuffer(), job)) {
+		return picture;
+	}
+	static uint64_t last = 0;
+	const uint64_t  key  = static_cast<uint64_t>(picture.width) << 48u | static_cast<uint64_t>(picture.height) << 32u |
+	                     static_cast<uint64_t>(w) << 16u | h;
+	if (key != last) {
+		last = key;
+		PSM_LOG("metalfx: present spatial %lux%lu -> %ux%u", static_cast<unsigned long>(picture.width),
+		        static_cast<unsigned long>(picture.height), w, h);
+	}
+	return scaled;
+}
+
 static void Start(MetalFx::Mode mode) {
 	const auto get      = [](const char* name) { return std::getenv(name); };
 	auto       settings = ParseUeSettings(get);
@@ -617,13 +975,7 @@ static void Start(MetalFx::Mode mode) {
 		if (!settings.log && !pass && !titles) {
 			return;
 		}
-		const Scaler::Order order {.blit_begin    = Sync::OnBlitEncoderBegin,
-		                           .blit_end      = Sync::OnBlitEncoderEnd,
-		                           .compute_begin = Sync::OnComputeEncoderBegin,
-		                           .compute_end   = Sync::OnComputeEncoderEnd,
-		                           .render_begin  = Sync::OnRenderEncoderBegin,
-		                           .render_end    = Sync::OnRenderEncoderEnd};
-		Scaler::Init(Device(), order);
+		InitScaler();
 		g_state          = new State(settings);
 		g_state->sharpen = sharp.on ? sharp.strength : 0.0f;
 		if (settings.log) {
@@ -636,6 +988,24 @@ static void Start(MetalFx::Mode mode) {
 	s.input_ref = {};
 	s.pending   = false;
 	s.titles    = titles;
+	s.detail = s.small = nil;
+	s.full         = {};
+	s.full_refused = false;
+	s.full_mode    = FullMode::Off;
+	s.scene        = {};
+	s.jitter       = titles && mode == MetalFx::Mode::Temporal && EnvBool("NPS5_PSM_METALFX_JITTER", false);
+	if (s.jitter) {
+		PSM_LOG("metalfx: the scene is drawn a part of a pixel aside");
+	}
+	if (const char* word = std::getenv("NPS5_PSM_METALFX_4K"); titles && word != nullptr) {
+		s.full_mode = std::strcmp(word, "1") == 0 && mode == MetalFx::Mode::Temporal ? FullMode::Temporal
+		              : std::strcmp(word, "2") == 0 && mode != MetalFx::Mode::Off     ? FullMode::Spatial
+		                                                                              : FullMode::Off;
+	}
+	if (s.full_mode != FullMode::Off) {
+		SetImageHook(OnImage);
+		PSM_LOG("metalfx: to the screen's size: %s", s.full_mode == FullMode::Temporal ? "temporal, at once" : "spatial, behind the title's effects");
+	}
 	if (titles) {
 		s.title = ParseTitlePass(std::getenv("KYTY_METALFX_PASS"));
 	}
@@ -672,6 +1042,14 @@ void FrameEnd() {
 	if (g_forget.load(std::memory_order_relaxed) && g_forget.exchange(false) && g_state != nullptr) {
 		g_state->history.Reset();
 	}
+}
+
+bool SceneMove(uint32_t w, uint32_t h, float (&move)[2]) noexcept {
+	return g_state != nullptr && g_state->jitter && g_state->scene.Of(w, h, move);
+}
+
+uint64_t CountFull() noexcept {
+	return g_state != nullptr ? g_state->full_draws : 0u;
 }
 
 int FormatStats(char* out, int size) {

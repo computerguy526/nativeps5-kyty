@@ -322,6 +322,38 @@ struct CodegenOptions {
 	// (Ratchet & Clank's 0xba61d861c2b03285) spins forever on a partition flag another workgroup
 	// published.
 	bool indirect_coherent = false;
+	// KYTY_COHERENT_BDA_ATOMIC=1 (default 0): a coherent dword load or store through BDA (GLC/DLC
+	// through a computed V# with KYTY_INDIRECT_COHERENT, or a coherent GLOBAL load) is a
+	// device-scope relaxed OpAtomicLoad followed by a device-scope acquire-release barrier, a store
+	// the barrier and then an OpAtomicStore. On Metal a `coherent device` access (what the Coherent
+	// decoration becomes) is not seen by a workgroup on another core while the dispatch runs: a
+	// decoupled look-back scan spins until psm_budget runs out (PPSA03671 CS 7e7bc09f4cadad5d,
+	// 80 ms; tests/psm/psm_coherent_poll_test.mm measures the three forms). Relaxed atomics are.
+	bool coherent_bda_atomic = false;
+	// KYTY_GLOBAL_STORES=1 (default 0): a FLAT/GLOBAL store to a guest address (StoreAddressU8/16/32,
+	// not scratch) is written through BDA as a store through a computed V# is (KYTY_BDA_WRITES:
+	// page-table lookup, written-page bit, dropped and logged when no buffer backs the page)
+	// instead of failing the emitter's validation ("writable FLAT/GLOBAL addresses require GPU
+	// ownership tracking"). For renderers whose BDA is guest memory itself (psm): the write lands
+	// in guest memory, and the program counts as writing unknown memory (has_address_writes).
+	// PPSA03671: the software-RT kernel 0xccc0ccc57e3a2e8b of the first level load.
+	bool global_stores = false;
+	// KYTY_COHERENT_BUFFER_ATOMIC=1 (default 0): the same for a 32-bit GLC/DLC access through a
+	// DESCRIPTOR buffer (the Coherent+Volatile storage-buffer block): a load is a device-scope
+	// relaxed OpAtomicLoad plus the acquire-release barrier, a store the barrier plus an
+	// OpAtomicStore; a DWORDX2+ coherent load is one atomic load per dword. Part of the codegen
+	// fingerprint.
+	bool coherent_buffer_atomic = false;
+	// KYTY_COHERENT_BUFFER_ATOMIC_ONLY=<hash>[,<hash>...] (hex guest shader hashes, default none):
+	// KYTY_COHERENT_BUFFER_ATOMIC for these programs only (the plain word makes a barrier-heavy
+	// kernel slower while removing another one's flag-poll stall). Unset/empty = today's output.
+	// Use CoherentBufferAtomicFor(hash). Part of the codegen fingerprint only when set.
+	std::vector<uint64_t> coherent_buffer_atomic_only;
+	[[nodiscard]] bool    CoherentBufferAtomicFor(uint64_t hash) const {
+		return coherent_buffer_atomic ||
+		       std::find(coherent_buffer_atomic_only.begin(), coherent_buffer_atomic_only.end(),
+		                 hash) != coherent_buffer_atomic_only.end();
+	}
 	// KYTY_BUFFER_PAIR_ATOMIC=1 (default 0; on in the PPSA01417 title preset): a raw
 	// BUFFER_LOAD_DWORDX2 / BUFFER_STORE_DWORDX2 with GLC or DLC, through a bound V# or one the
 	// shader computed (BDA), whose two dwords are contiguous, in range and 8-byte aligned at run
@@ -368,6 +400,18 @@ struct CodegenOptions {
 	// DontInline helpers because DontInline decoders lost the device in other titles' huge kernels
 	// (see indirect_format_inline).
 	bool huge_helper_outline = true;
+	// KYTY_BDA_READ_CALL=1 (default 0; wolvgate): in a module of at least BdaReadCallWords SPIR-V words
+	// (the emitter emits it once as usual, and again when it is that big), each plain guarded
+	// guest-pointer dword read (LoadBdaDword: get_bda_pointer + if/else + phi at every site) becomes
+	// one OpFunctionCall of a per-module helper bda_read_dword(address). psm's MslCallHelpers keeps it
+	// a call (noinline) in texts of 1 MiB and more; below that it stays always_inline. Smaller modules
+	// are emitted byte for byte as without the word. Metal's compiler needs ~190 bytes of memory per
+	// byte of MSL: a software-RT kernel with ~3,800 such reads went 13.1 -> 9.8 MB of MSL
+	// (wolvmtlcrash T1 prototype). Same results.
+	bool bda_read_call = false;
+	// KYTY_BDA_READ_CALL_WORDS: the module size from which bda_read_call acts (default 200,000
+	// SPIR-V words, ~1 MiB of MSL; tests set it low).
+	uint32_t bda_read_call_words = 200'000;
 	// KYTY_NULL_BUFFER_SHARE=1 (default 0): a null buffer V# (all zeros) specializes like the last
 	// live V# of its slot (ResourceMaterialization.cpp SpecializeBuffer), so a shader whose slots
 	// are null in some dispatches and live in others has one permutation instead of one per
@@ -442,6 +486,41 @@ struct CodegenOptions {
 	// the same instructions. Ghost of Yotei's CS 0x2b6417d1a9a30084 ran as a 158-block dispatcher
 	// loop for ~3 s of GPU time per frame.
 	bool cfg_clone_regions = false;
+	// KYTY_CFG_BREAK_MERGE=1 (default 0): in a loop, a selection whose arms break to the loop's merge from nested
+	// selections takes the merge found with those breaks ignored (ShaderCFG.cpp MergeIgnoringLoopBreaks) instead of
+	// the loop's own merge ("duplicate structured merge block": a dispatcher loop before). Same instructions, same order.
+	bool cfg_break_merge = false;
+	// KYTY_CFG_SKIP_ROUTE=1 (default 0): a selection whose one arm jumps to its merge over a block that another branch
+	// also enters (an S_CBRANCH_EXECZ skip over a region with a second entry) is routed through one goto variable and a
+	// select block instead of falling back to the dispatcher loop (ShaderCFG.cpp RouteOneSkipEdge). No instruction is
+	// copied; cloning (KYTY_CFG_CLONE_REGIONS) refuses such regions when they hold a loop.
+	bool cfg_skip_route = false;
+	// KYTY_CFG_SKIP_ROUTE_RT=1 (default 0): KYTY_CFG_SKIP_ROUTE for ray-tracing programs only (programs with BVH
+	// intersection instructions; CFG::Graph::has_bvh). A software ray-traversal kernel whose structurization fails
+	// otherwise runs its whole body as a dispatcher loop (Wolverine's full-resolution RT kernel, ~25 ms a frame on
+	// M5); the word structures it without touching any other program (pixel shaders keep today's form). Like the
+	// plain word it only acts where structurization would otherwise fail.
+	bool cfg_skip_route_rt = false;
+	// KYTY_CFG_ONLY=<list> / KYTY_CFG_DENY=<list> (default unset; wolvperf15): per-shader gate of the
+	// CFG structuring words KYTY_CFG_BREAK_MERGE, KYTY_CFG_SKIP_ROUTE, KYTY_CFG_CLONE_EXITS and
+	// KYTY_CFG_CLONE_REGIONS. <list> is a file of hex guest shader hashes (one per line, '#'
+	// comments; any value with a '/') or hex hashes separated by ',' / ' '. ONLY: the words act on
+	// listed programs alone; DENY: never on listed programs (DENY wins). A program whose hash the
+	// CFG builder does not know (analysis-only graphs) is treated as unlisted. KYTY_CFG_SKIP_ROUTE_RT
+	// is not gated (ray-tracing programs only already). An ONLY file that cannot be read leaves an
+	// empty list: the words act nowhere (loud "[cfg] ERROR" at start-up). Sorted; the list CONTENT is
+	// in the codegen fingerprint whenever a gated word is on, the path is not.
+	std::vector<uint64_t> cfg_only;
+	std::vector<uint64_t> cfg_deny;
+	bool                  cfg_only_set = false;
+	// KYTY_CALL_TARGET_SLOTS=1 (default 0; psm only: the renderer must fill the slots): an expanded
+	// S_SWAPPC_B64 call compares its target pair against per-dispatch shader-data slots instead of
+	// the callees' guest addresses as literals (ShaderCalls.h), the callee bodies ordered by their
+	// code, and the call takes every target its table names (the union of those seen, not the
+	// KYTY_SHADER_CALLS_TOPK most used ones). Callees that the game loads at other addresses in
+	// another session then give the same expanded words, digest and pipeline (Wolverine's
+	// ray-tracing kernel got a new key, and so a 30-220 s build, every session).
+	bool call_target_slots = false;
 	// KYTY_STORAGE_LENGTH_ZERO=1 (default 0): a storage-buffer OpArrayLength of 0 counts as
 	// unbounded (0xffffffff), leaving the bounds check to the device. NVIDIA returns 0 for a
 	// binding of 2 GiB or more (Insomniac binds its whole vertex pool, 3 GiB, through one V#); with
@@ -758,6 +837,10 @@ struct CodegenOptions {
 	// a host compiler cannot fold away against a later UnpackHalf2x16; MAD_MIXLO/HI round once (f64
 	// Fma; not in a CS with FLOAT_MODE != 0xC0, which has no Float64 path).
 	bool f16_exact_round = false;
+	// KYTY_F64_INT_COMPARE=1 (default off): V_CMP_*_F64 (and O/U) compare the two IEEE patterns with 32-bit integer
+	// operations (frontend/translate/F64IntCompare.h): exact, and no double in the module (Metal has none). Joins the
+	// fingerprint only when on.
+	bool f64_int_compare = false;
 	// KYTY_MOVREL_FULL_M0=1 (default 0; ISA 3.6.1/3.7): V_MOVRELS/V_MOVRELD/V_MOVRELSD index with
 	// the whole 32-bit M0 instead of M0[7:0]: an out-of-range source reads v0, an out-of-range
 	// destination writes nothing.
@@ -979,6 +1062,10 @@ struct CodegenOptions {
 	// KYTY_CLIP_GUARD=0 (AMD test 3 diagnostic, default on): vertex shaders do not reserve a clip
 	// plane for the zero-position cull (the "emitted zero-position clip guard").
 	bool clip_guard = true;
+	// KYTY_POSITION_NONFINITE_CULL=1 (default off): a position export (pos0) with an inf or NaN in
+	// any component becomes the quiet NaN in all four, so the primitive is culled as on the guest
+	// GPU (Apple GPUs draw a +-inf vertex as a point at infinity). Joins the fingerprint only when on.
+	bool position_nonfinite_cull = false;
 	// KYTY_LDS_SLOTS=1 (default off; strxno/KytyPS5-GT7 220abc01c, adapted): a non-compute stage
 	// keeps its LDS in a function-scope array of its own invocation, which the driver puts in local
 	// memory because it is indexed dynamically. When every LDS access of the program is a dword
@@ -1203,6 +1290,12 @@ inline constexpr uint32_t LoopGuardHashGdsFromEnd = RtNodeStatsGdsFromEnd + RtNo
                                               std::vector<uint64_t>* hashes = nullptr);
 // KYTY_WAVE64_WARPS (+ _DENY / _ALLOW lists): may this wave64 compute program run as a split wave?
 [[nodiscard]] bool Wave64WarpsShaderAllowed(uint64_t shader_hash);
+// KYTY_CFG_ONLY / KYTY_CFG_DENY: may the CFG structuring words act on this guest program? True
+// when no list is set. hash_known=false (graphs built without a program hash): unlisted.
+[[nodiscard]] bool CfgWordsShaderAllowed(uint64_t shader_hash, bool hash_known = true);
+// Parses a KYTY_CFG_ONLY / KYTY_CFG_DENY value (file path when it holds a '/', else hex hashes
+// separated by ',' or blanks) into a sorted, unique list; *ok=false: a file that cannot be read.
+[[nodiscard]] std::vector<uint64_t> ParseCfgHashList(const char* value, bool* ok);
 // KYTY_GPU_ACCURACY=normal covers this stage ("fs"/"cs") of a shader with this hash (lists apply).
 [[nodiscard]] bool SelectivePrecisionApplies(uint64_t shader_hash, const char* stage);
 // KYTY_GPU_ACCURACY=low covers this stage ("fs"/"cs") of a shader with this hash (lists apply).

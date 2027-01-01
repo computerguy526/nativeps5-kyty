@@ -22,13 +22,22 @@ void CollectShaderData(const Program& program, BindingLayout& layout) {
 	std::array<bool, NumScalarRegs> registers {};
 	bool uses_dispatch_threads = false;
 	bool                            uses_call_state       = false;
+	uint32_t                        call_target_dwords    = 0;
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			if (!inst.HasUses()) {
 				continue;
 			}
 			uses_dispatch_threads |= inst.GetOpcode() == ValueOpcode::GetDispatchThreadExtent;
-			uses_call_state |= inst.GetOpcode() == ValueOpcode::CallStateParam;
+			if (inst.GetOpcode() == ValueOpcode::CallStateParam) {
+				// KYTY_CALL_TARGET_SLOTS: indices from CallTargetParamBase are call-target dwords.
+				const auto index = inst.Arg(0).IsImmediate() ? inst.Arg(0).U32() : 0u;
+				if (index >= CallTargetParamBase) {
+					call_target_dwords = std::max(call_target_dwords, index - CallTargetParamBase + 1u);
+				} else {
+					uses_call_state = true;
+				}
+			}
 			if (inst.GetOpcode() != ValueOpcode::GetUserData) {
 				continue;
 			}
@@ -55,6 +64,11 @@ void CollectShaderData(const Program& program, BindingLayout& layout) {
 	if (uses_call_state) {
 		layout.call_state_dword = layout.memory_offset_dword;
 		layout.memory_offset_dword += BindingLayout::CallStateDwords;
+	}
+	if (call_target_dwords != 0) {
+		layout.call_target_dword  = layout.memory_offset_dword;
+		layout.call_target_dwords = call_target_dwords;
+		layout.memory_offset_dword += call_target_dwords;
 	}
 }
 

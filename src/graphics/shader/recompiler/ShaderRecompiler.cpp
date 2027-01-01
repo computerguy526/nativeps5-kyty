@@ -1447,6 +1447,8 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
 	     static_cast<uint64_t>(decoded.instructions.size()), phase_ms());
 	NoteBvhInstructions(options, decoded, decode_bvh);
+	decoded.shader_hash       = options.shader_hash; // KYTY_CFG_ONLY / _DENY (CFG::BuildGraph)
+	decoded.shader_hash_known = true;
 	if (Decoder::SkipUndecodable()) {
 		uint32_t bad_pc = 0, bad_code = 0;
 		if (Decoder::TakeUndecodable(bad_pc, bad_code)) {
@@ -1571,6 +1573,16 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " CFG BuildGraph\n", GetDumpLabel(options),
 	     StageName(options.stage), options.shader_hash);
 	auto cfg = CFG::BuildGraph(decoded);
+	if (cfg.cfg_words && GetCodegenOptions().cfg_only_set) {
+		// KYTY_CFG_ONLY: one line per listed program the words act on (proof the list matched).
+		static std::mutex         listed_mutex;
+		static std::set<uint64_t> listed;
+		std::lock_guard           lock(listed_mutex);
+		if (listed.insert(options.shader_hash).second) {
+			std::fprintf(stderr, "[cfg] words on 0x%016" PRIx64 " stage=%s\n", options.shader_hash,
+			             StageName(options.stage));
+		}
+	}
 	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " CFG BuildGraph blocks=%" PRIu64
 	     " loops=%" PRIu64 " back_edges=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
@@ -1763,6 +1775,32 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 			}
 		}
 	}
+	// The pixel input count is the draw's (SPI_PS_IN_CONTROL.NUM_INTERP), not the program's. A draw
+	// whose count is below an input the program reads (psm rc 65: the draw's registers came from
+	// register lists that held no register writes yet) gets the program refused and its draws
+	// skipped, instead of stopping the emulator in CollectShaderInfo.
+	if (ir.stage == ShaderType::Pixel && options.input_info.pixel != nullptr) {
+		const auto count = options.input_info.pixel->input_num;
+		if (const auto past = IR::PixelInputPastCount(ir, count); past != UINT32_MAX) {
+			auto reason = fmt::format("reads pixel input {} of a draw with {} (SPI_PS_IN_CONTROL)",
+			                          past, count);
+			NoteSkippedProgram(options, 0, reason);
+			TranslateResult skipped;
+			skipped.skip_dispatch = true;
+			skipped.skip_reason   = std::move(reason);
+			return skipped;
+		}
+	}
+	// KYTY_REFUSE_FLAT_WRITES=1: refused here (draws/dispatches skipped) instead of the emitter's fatal validation.
+	if (Spirv::RefuseFlatWritesOn() && !GetCodegenOptions().global_stores &&
+	    Spirv::HasWritableFlatGlobal(ir)) [[unlikely]] {
+		constexpr std::string_view reason = "writable FLAT/GLOBAL address (no GPU ownership tracking)";
+		NoteSkippedProgram(options, 0, reason);
+		TranslateResult skipped;
+		skipped.skip_dispatch = true;
+		skipped.skip_reason   = std::string(reason);
+		return skipped;
+	}
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {
@@ -1871,7 +1909,8 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 
 	// Copy the export at its original control-flow/EXEC site, not an interface placeholder.
 	// Iterate only original instructions: aliases are never recursively copied.
-	if (ir.stage == ShaderType::Vertex && options.input_info.vertex != nullptr) {
+	// (A mesh program has aliases only when the renderer links it: psm NPS5_PSM_MESH_FIELDS=1.)
+	if ((ir.stage == ShaderType::Vertex || ir.stage == ShaderType::Mesh) && options.input_info.vertex != nullptr) {
 		const auto& vertex = *options.input_info.vertex;
 		if (vertex.param_alias_mask != 0) {
 			for (auto* block: ir.blocks) {

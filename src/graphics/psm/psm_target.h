@@ -161,6 +161,10 @@ void NoteSmallFill(uint64_t address, uint64_t size, uint32_t word);
 // The word of the newest one that touches the range. False: none does, or it does not cover it.
 [[nodiscard]] bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word);
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word);
+// A masked copy (psm_maskcopy.h) to [address, +size) is recorded, element i from 32-bit element i & mask at source: each piece
+// of metadata in it gets the word that the source holds for it (mixed: no clear). A piece whose source is not one run, or
+// cannot be read, keeps its state. Returns the pieces noted.
+uint32_t NoteMetadataCopy(uint64_t address, uint64_t size, uint64_t source, uint32_t mask);
 // psmsync: a dispatch or DMA proven to write `word` to every dword of [address, +size) is about to
 // run. A live surface whose memory it covers is cleared instead (its next pass loads with Clear;
 // anything that samples it before gets the clear first, through NoteSampled). True: the range is
@@ -169,6 +173,13 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word);
 // Whether the range touches the metadata of a known target (a cheap test; any dispatch may ask).
 [[nodiscard]] bool IsMetadataRange(uint64_t address, uint64_t size);
+// NPS5_PSM_HTILE_EXPAND=1 (psm_htile_expand.h): a draw wrote depth or stencil of the target this HTILE belongs to.
+void NoteHtileDrawn(const SurfaceMeta& meta);
+// A dispatch is about to bind [address, +size): HTILEs there that draws wrote since their last game write get the
+// expanded word first (on the GPU, before the dispatch). Returns how many.
+uint32_t ExpandHtileBeforeUse(uint64_t address, uint64_t size);
+[[nodiscard]] bool     HtileExpandOn();
+[[nodiscard]] uint64_t HtileExpands();
 
 #ifdef __OBJC__
 // A draw or dispatch about to be encoded samples this texture (TextureRef::base; before its
@@ -187,7 +198,11 @@ id<MTLTexture> FindFlipSource(uint64_t address, uint32_t width, uint32_t height)
 struct TargetCounters {
 	uint64_t meta_clears = 0, meta_writes = 0, eliminates = 0, resolves = 0, depth_copies = 0,
 	         unsupported = 0, feedback_breaks = 0, flip_misses = 0, sampled_clears = 0,
-	         fills_consumed = 0, fills_armed = 0, fill_clears = 0;
+	         fills_consumed = 0, fills_armed = 0, fill_clears = 0,
+	         meta_over_fill = 0, // NPS5_PSM_META_OVER_FILL: armed memory fills that gave way to a compression-data clear
+	         meta_last_write = 0, // NPS5_PSM_META_LAST_WRITE: layouts armed by a write that only touched the layout before
+	         meta_kind_kept = 0; // NPS5_PSM_META_KIND_KEEP: armed clears kept when a range's memory became another kind's
+	uint64_t fill_rules = 0;     // v2ray NPS5_PSM_FILL_SIZE_RULE / _FILL_WRITE_SUPERSEDES: arms refused or ended
 };
 [[nodiscard]] TargetCounters GetTargetCounters();
 

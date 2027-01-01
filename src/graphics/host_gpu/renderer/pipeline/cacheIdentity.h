@@ -65,8 +65,27 @@ inline constexpr std::string_view NonCodegenSwitches[] = {
     "KYTY_WAVE64_WARPS_LOG",
 };
 
+// Run-mode words: they say what a run does (a prepare run, the list a run works from, which pipelines
+// it prefetches), never what a translation produces. None is named in the codegen source set today
+// (2026-12-19), so none is in the fingerprint; if a literal of one ever lands in a source of the set it
+// must not re-key the cache (a prepare run's programs.bin was refused by the next run, "wasted
+// prepare"). Matched by shape; every codegen switch whose name has one of these shapes is listed in
+// CodegenNamedLikeRunMode and stays counted.
+[[nodiscard]] inline bool IsRunModeSwitch(std::string_view name) {
+	constexpr std::string_view CodegenNamedLikeRunMode[] = {"KYTY_SELECTOR_SHARED_LIST"};
+	if (std::find(std::begin(CodegenNamedLikeRunMode), std::end(CodegenNamedLikeRunMode), name) !=
+	    std::end(CodegenNamedLikeRunMode)) {
+		return false;
+	}
+	const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+	return name.starts_with("NPS5_") || name.starts_with("KYTY_PIPELINE_") ||
+	       name.starts_with("KYTY_SHADER_PREPARE") || has("_PREPARE") || name.ends_with("_PREFETCH") ||
+	       name.starts_with("KYTY_JOURNAL_");
+}
+
 [[nodiscard]] inline bool IsNonCodegenSwitch(std::string_view name) {
-	return std::binary_search(std::begin(NonCodegenSwitches), std::end(NonCodegenSwitches), name);
+	return std::binary_search(std::begin(NonCodegenSwitches), std::end(NonCodegenSwitches), name) ||
+	       IsRunModeSwitch(name);
 }
 
 // A set switch whose value the translation reads exactly as unset: KYTY_BDA_FENCE=0 / off / empty

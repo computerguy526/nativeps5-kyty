@@ -3,12 +3,13 @@
 // behind the kernel that wrote them, and bounded: whatever the game's memory holds, the GPU is done soon, and what is right
 // is drawn. Own process: the words are read once. NPS5_PSM_MESH_SAFE=0 in the environment: what it is like without (the
 // GPU is busy for seconds, or the guard ends the process).
-#include "conf/conf_case.h"
+#include "conf/conf_records.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 using namespace Conf;
@@ -16,109 +17,13 @@ using namespace Conf;
 static const bool g_env = [] {
 	setenv("NPS5_PSM_PLAY", "0", 1); // (it forbids the mode below)
 	setenv("NPS5_PSM_NATIVE_MESH_INDIRECT", "3", 1);
-	setenv("NPS5_PSM_MESH_SAFE", "1", 0);
+	const char* safe = std::getenv("NPS5_PSM_MESH_SAFE");
+	setenv("NPS5_PSM_MESH_SAFE", safe != nullptr && std::strcmp(safe, "0") == 0 ? "0" : "1", 1);
 	setenv("NPS5_PSM_GUARD_ON", "1", 1);
+	setenv("NPS5_PSM_MESH_START_MS", "250", 1); // (a level's start is two seconds without a mesh draw in a game; the cases here pause 400 ms)
 	setenv("NPS5_PSM_LABELS", "auto", 0);
 	return true;
 }();
-
-namespace {
-
-using Counts = std::vector<uint32_t>; // a record
-
-constexpr uint32_t Wide = 16, High = 16;
-constexpr V4f      Green = {{0, 1, 0, 1}}, Black = {{0, 0, 0, 1}};
-constexpr uint32_t Huge = (1u << 24u) + 3u, NotANumber = 0x7fc00000u, One = 0x3f800000u, All = 0xffffffffu;
-
-double Ms() {
-	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-// A frame of the game's ends.
-bool Flip() {
-	static int         handle = 0;
-	static Cmd::Target buffer;
-	if (handle == 0) {
-		buffer.w = 320, buffer.h = 180, buffer.type = 6, buffer.format = 130;
-		buffer.address           = Alloc(1024 * 1024, 65536);
-		const uint64_t attribute = Alloc(128, 16), list = Alloc(64, 16);
-		*HostAs<uint64_t>(list)  = buffer.address;
-		CpuWrote(list, 64);
-		using Open      = int (*)(int, int, int, const void*);
-		using SetAttr   = void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t);
-		using Register  = int (*)(int, int, int, uint64_t, int, uint64_t, int, uint64_t);
-		const auto open = reinterpret_cast<Open>(Entry("VideoOutOpen"));
-		const auto attr = reinterpret_cast<SetAttr>(Entry("VideoOutSetBufferAttribute2"));
-		const auto reg  = reinterpret_cast<Register>(Entry("VideoOutRegisterBuffers2"));
-		if (open == nullptr || attr == nullptr || reg == nullptr) return false;
-		handle = open(255, 0, 0, nullptr);
-		if (handle <= 0) return false;
-		attr(attribute, 0x8000000022000000ull, 0, buffer.w, buffer.h, 0, 0, 0);
-		if (reg(handle, 0, 0, list, 1, attribute, 0, 0) != 0) return false;
-	}
-	static uint32_t k = 0;
-	Cmd             c = Begin(buffer);
-	Fill(c, {{0, 0, 1, 1}});
-	c.Barrier();
-	c.w.insert(c.w.end(), {0xc004105cu, static_cast<uint32_t>(handle), 0u, 1u, k++, 0u});
-	return SubmitAndWait(c.w);
-}
-
-// Records that a kernel of the game writes, at one place, frame after frame.
-struct Records {
-	uint32_t stride = 0, count = 0;
-	bool     indexed = false;
-	uint64_t at = 0;
-	Records(uint32_t stride_, uint32_t count_, bool indexed_): stride(stride_), count(count_), indexed(indexed_), at(Alloc(stride_ * count_, 256)) {}
-
-	void ByKernel(Cmd& c, const std::vector<Counts>& records) const {
-		std::vector<uint32_t> words(count * stride / 4u, All);
-		for (size_t k = 0; k < records.size(); k++) std::copy(records[k].begin(), records[k].end(), words.begin() + static_cast<long>(k * stride / 4u));
-		const auto n = static_cast<uint32_t>(words.size());
-		c.Cs(CONF_CS(cs_copy), Words({W(BufferSharp(Upload(words.data(), n * 4u), 4, n, F32_UINT)), W(BufferSharp(at, 4, n, F32_UINT)), {0u}}), 64, 1, 1, 1);
-		c.Dispatch((n + 63u) / 64u, 1, 1);
-		c.Barrier();
-	}
-	// Column k of the target is made green by the draw of record k.
-	void Draw(Cmd& c) const {
-		static const uint16_t idx[] = {0, 1, 2, 0, 1, 2};
-		static const uint64_t list  = Upload(idx, sizeof idx);
-		for (uint32_t k = 0; k < count; k++) {
-			c.Scissor(k * Wide, 0, Wide, High);
-			c.Vs(CONF_VS(vs_full), W({0.0f}));
-			c.Ps(CONF_PS(ps_color), W({0, 1, 0, 1}));
-			if (indexed) c.IndexBase(list, 6, 0);
-			c.DrawIndirect(at, indexed, -1, -1, k * stride);
-		}
-		c.Scissor(0, 0, count * Wide, High);
-	}
-};
-
-// The columns that are green: bit k.
-uint32_t Columns(const Image& img, uint32_t count) {
-	uint32_t out = 0;
-	for (uint32_t k = 0; k < count; k++) {
-		const auto p = img.At(k * Wide + Wide / 2, High / 2);
-		out |= NearPixel(p, Green, 0.01f) ? 1u << k : 0u;
-		if (!NearPixel(p, Green, 0.01f) && !NearPixel(p, Black, 0.01f)) out |= 1u << 31u;
-	}
-	return out;
-}
-
-// One frame of these records: the columns that are green. slow: more than two seconds.
-uint32_t Frame(const Records& r, const std::vector<Counts>& records, bool& slow, const char* name = nullptr) {
-	static const auto t = NewTarget(16 * Wide, High);
-	const auto        start = Ms();
-	Cmd               c = Begin(t);
-	Fill(c, Black);
-	r.ByKernel(c, records);
-	r.Draw(c);
-	const auto img = Render(c, t, name);
-	slow |= Ms() - start > 2000;
-	return Columns(img, r.count);
-}
-
-} // namespace
 
 // Counts that are too large in every way, between two that are right; seen for the first time, and known for a while.
 PSM_TEST(safe_counts) {
@@ -270,50 +175,80 @@ PSM_TEST(safe_culling_kernel) {
 }
 
 // What it is for: a frame's indirect mesh draw waits for the GPU while the frame draws with records that are not known, and
-// in a level's first 300 frames; after that it does not, and draws all the same. (NPS5_PSM_MESH_SAFE=2: it always waits.)
-PSM_TEST(safe_mesh_record_waits_no_more) {
-	CONF_START();
-	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
-	const auto counters = reinterpret_cast<const std::atomic<uint64_t>* (*)()>(Symbol("_ZN4Libs8Graphics3Psm11GetCountersEv"));
-	PSM_CHECK(counters != nullptr);
-	if (counters == nullptr) return;
-	const auto          t = NewTarget(64, 32), other = NewTarget(4 * Wide, High);
-	const Records       draws(20, 4, true), mesh(20, 1, true);
-	std::vector<Vertex> v;
-	for (const auto& [x, y] : {std::pair<float, float> {-0.4f, 1}, {1, 1}, {-0.4f, -1}, {1, -1}}) v.push_back({{x, y, 0, 1}, {1, 0, 0, 1}});
-	const uint16_t idx[]  = {0, 1, 2, 2, 1, 3};
-	const uint64_t list   = Upload(idx, sizeof idx);
-	const auto     user   = VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), 4, 0.0f);
-	const auto     frame  = [&] { // the waits of one
-		const auto before = counters()[1].load();
-		Cmd        c      = Begin(other);
-		Fill(c, Black);
-		draws.ByKernel(c, {{3, 1, 0, 0, 0}, {6, 1, 0, 0, 0}, {3, 2, 0, 0, 0}, {3, 1, 3, 0, 0}});
-		draws.Draw(c);
-		mesh.ByKernel(c, {{6, 1, 0, 0, 0}});
-		c.DrawDefaults();
-		c.Color(0, t);
-		c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
-		c.Viewport(64, 32);
-		Fill(c, Black);
-		c.Vs(CONF_VS(vs_ngg), user);
-		c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
-		c.Ps(CONF_PS(ps_attr), {0u});
-		c.IndexBase(list, 6, 0);
-		c.DrawIndirect(mesh.at, true);
-		const auto img = Render(c, t, nullptr);
-		EXPECT_RECT(img, 20, 4, 60, 28, {{1, 0, 0, 1}});
-		const auto waits = counters()[1].load() - before;
-		PSM_CHECK(Flip());
-		return waits;
-	};
+// in a level's first 300 frames; after that it does not, and draws all the same.
+namespace {
+
+const std::atomic<uint64_t>* Counters() {
+	static const auto fn = reinterpret_cast<const std::atomic<uint64_t>* (*)()>(Symbol("_ZN4Libs8Graphics3Psm11GetCountersEv"));
+	return fn != nullptr ? fn() : nullptr;
+}
+uint64_t Over() {
+	static const auto fn = reinterpret_cast<uint64_t (*)()>(Symbol("_ZN4Libs8Graphics3Psm7Records9CountOverEv"));
+	PSM_CHECK(fn != nullptr);
+	return fn != nullptr ? fn() : 0;
+}
+
+const std::vector<Counts> Right {{3, 1, 0, 0, 0}, {6, 1, 0, 0, 0}, {3, 2, 0, 0, 0}, {3, 1, 3, 0, 0}};
+
+// A frame that draws with these records, in front of an indirect mesh draw. How often it waited. columns: those that are
+// green.
+template <typename After>
+uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records, uint32_t columns, After&& after) {
+	static const auto    t = NewTarget(64, 32), other = NewTarget(4 * Wide, High);
+	static const Records mesh(20, 1, true);
+	static const auto    user = [] {
+		std::vector<Vertex> v;
+		for (const auto& [x, y] : {std::pair<float, float> {-0.4f, 1}, {1, 1}, {-0.4f, -1}, {1, -1}}) v.push_back({{x, y, 0, 1}, {1, 0, 0, 1}});
+		return VertexSharp(Upload(v.data(), v.size() * sizeof(Vertex)), 4, 0.0f);
+	}();
+	static const uint16_t idx[]  = {0, 1, 2, 2, 1, 3};
+	static const uint64_t list   = Upload(idx, sizeof idx);
+	const auto            before = Counters()[1].load();
+	Cmd                   c      = Begin(other);
+	Fill(c, Black);
+	draws.ByKernel(c, records);
+	after(c);
+	draws.Draw(c);
+	mesh.ByKernel(c, {{6, 1, 0, 0, 0}});
+	c.DrawDefaults();
+	c.Color(0, t);
+	c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
+	c.Viewport(64, 32);
+	Fill(c, Black);
+	c.Vs(CONF_VS(vs_ngg), user);
+	c.Ngg(static_cast<uint32_t>(user.size()), 256, 16, 48);
+	c.Ps(CONF_PS(ps_attr), {0u});
+	c.IndexBase(list, 6, 0);
+	c.DrawIndirect(mesh.at, true);
+	const auto img = Render(c, t, nullptr);
+	EXPECT_RECT(img, 20, 4, 60, 28, {{1, 0, 0, 1}});
+	const auto waits = Counters()[1].load() - before;
+	Cmd        look  = Begin(other);
+	PSM_EQ(Columns(Render(look, other, nullptr), 4), columns);
+	PSM_CHECK(Flip());
+	return waits;
+}
+
+uint64_t MeshFrame(const Records& draws, const std::vector<Counts>& records = Right, uint32_t columns = 0xf) {
+	return MeshFrame(draws, records, columns, [](Cmd&) {});
+}
+
+// The same for records that are somewhere else in every frame.
+Records Elsewhere() {
+	static uint32_t k    = 0;
+	static uint64_t pool = Alloc(4096 * 256, 65536);
+	Records         r(20, 4, true, pool + uint64_t {k++ % 4096u} * 256u);
+	return r;
+}
+template <typename F>
+void WaitsNoMore(F&& frame) {
 	uint64_t early = 0, late = 0, again = 0;
+	std::this_thread::sleep_for(std::chrono::milliseconds(400)); // (a start, whatever was drawn before)
 	for (int i = 0; i < 8; i++) early += frame() != 0;
-	for (int i = 0; i < 330; i++) (void)frame();
+	for (int i = 0; i < 640; i++) (void)frame(); // (the cases before have garbage by the same kernel: 300 more)
 	for (int i = 0; i < 8; i++) late += frame() != 0;
 	PSM_CHECK(early >= 6); // (the kernel can be done by then)
-	const bool only_watches = std::string(std::getenv("NPS5_PSM_MESH_SAFE")) == "2";
-	PSM_CHECK(only_watches ? late >= 6 : late == 0);
+	PSM_EQ(late, uint64_t {0});
 	// A pause, as where a level is loaded: from the start.
 	std::this_thread::sleep_for(std::chrono::milliseconds(400));
 	for (int i = 0; i < 8; i++) again += frame() != 0;
@@ -321,7 +256,136 @@ PSM_TEST(safe_mesh_record_waits_no_more) {
 	late = 0;
 	for (int i = 0; i < 330; i++) (void)frame();
 	for (int i = 0; i < 8; i++) late += frame() != 0;
-	PSM_CHECK(only_watches ? late >= 6 : late == 0);
+	PSM_EQ(late, uint64_t {0});
+}
+
+} // namespace
+
+PSM_TEST(safe_mesh_record_waits_no_more) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	const Records draws(20, 4, true);
+	WaitsNoMore([&] { return MeshFrame(draws); });
+}
+
+// The records are somewhere else in every frame: it is their kernel that is known. Garbage of it is bounded as ever, and
+// then the frames wait again.
+PSM_TEST(safe_mesh_record_with_records_elsewhere) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	const auto before = Over();
+	WaitsNoMore([] { return MeshFrame(Elsewhere()); });
+	PSM_EQ(Over(), before);
+	const double start = Ms();
+	PSM_EQ(MeshFrame(Elsewhere(), {{3, 1, 0, 0, 0}, {Huge, 1, 0, 0, 0}, {3, All, 0, 0, 0}, {NotANumber, NotANumber, 0, 0, 0}}, 1u), uint64_t {0});
+	uint64_t waits = 0;
+	for (int i = 0; i < 24; i++) waits += MeshFrame(Elsewhere()) != 0; // (what the GPU found is known some frames later)
+	PSM_CHECK(waits >= 10);
+	PSM_EQ(Over(), before + 3);
+	PSM_CHECK(Ms() - start < 4000);
+}
+
+// Hundreds of records in one buffer.
+PSM_TEST(safe_mesh_record_with_many_records) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	constexpr uint32_t  Many = 700;
+	static const auto   pool = Alloc(64 * 14336, 65536);
+	uint32_t            k    = 0;
+	std::vector<Counts> records(Many, Counts {3, 0, 0, 0, 0});
+	for (const uint32_t i: {0u, 256u, 400u, 699u}) records[i] = {3, 1, 0, 0, 0};
+	WaitsNoMore([&] {
+		Records r(20, Many, true, pool + uint64_t {k++ % 64u} * 14336u);
+		r.which = {0, 256, 400, 699};
+		return MeshFrame(r, records);
+	});
+}
+
+// Another kernel, and a packet, change a word of records that had been taken: the draws have what was written last, and
+// the frames do not wait.
+PSM_TEST(safe_mesh_record_with_records_changed) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	if (Counters() == nullptr) return;
+	const std::vector<Counts> first {{3, 1, 0, 0, 0}, {3, 0, 0, 0, 0}, {3, 0, 0, 0, 0}, {3, 1, 0, 0, 0}};
+	uint32_t                  k = 0;
+	WaitsNoMore([&] {
+		const Records  r  = Elsewhere();
+		const uint32_t on = k++ % 3u; // the last one is switched off in every third frame
+		return MeshFrame(r, first, on == 0 ? 7u : 0xfu, [&](Cmd& c) {
+			c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(r.at + 20 + 4, 4, 1, F32_UINT)), {1u}}), 64, 1, 1, 1);
+			c.Dispatch(1, 1, 1);
+			c.Barrier();
+			if (on == 0) {
+				c.Cs(CONF_CS(cs_fill), Words({W(BufferSharp(r.at + 60 + 4, 4, 1, F32_UINT)), {0u}}), 64, 1, 1, 1);
+				c.Dispatch(1, 1, 1);
+				c.Barrier();
+			}
+			c.WriteData(r.at + 40 + 4, {1u});
+			c.Barrier();
+		});
+	});
+}
+
+// A kernel writes records in one frame and something else in the next, where no draw looks; and once more over the records
+// of the same frame, before and behind their draw.
+PSM_TEST(safe_kernel_that_writes_other_things) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto                before = Over();
+	bool                      slow   = false;
+	const std::vector<Counts> other(4, Counts {NotANumber, All, One, Huge, All}), off(4, Counts {3, 0, 0, 0, 0});
+	static const auto         t = NewTarget(16 * Wide, High);
+	for (int frame = 0; frame < 24; frame++) {
+		const Records r = Elsewhere();
+		if (frame % 2 == 1) {
+			Cmd c;
+			r.ByKernel(c, other);
+			PSM_CHECK(SubmitAndWait(c.w));
+		} else {
+			PSM_EQ(Frame(r, Right, slow), 0xfu);
+			Cmd c = Begin(t); // the same buffer: something else, records that draw nothing, something else, records
+			Fill(c, Black);
+			r.ByKernel(c, other);
+			r.ByKernel(c, off);
+			r.Draw(c);
+			c.Barrier();
+			r.ByKernel(c, other);
+			const auto none = Render(c, t, nullptr);
+			PSM_EQ(Columns(none, 4), 0u);
+			Cmd d = Begin(t);
+			r.ByKernel(d, Right);
+			r.Draw(d);
+			d.Barrier();
+			r.ByKernel(d, other);
+			PSM_EQ(Columns(Render(d, t, nullptr), 4), 0xfu);
+		}
+		PSM_CHECK(Flip());
+	}
+	for (int i = 0; i < 10; i++) PSM_CHECK(Flip());
+	PSM_EQ(Over(), before);
+	PSM_CHECK(!slow);
+}
+
+// (Last: the kernel's records are bounded by the largest index buffer its draws had.)
+// A draw with a larger index buffer than any before: what it draws from behind the old end is not left out.
+PSM_TEST(safe_records_with_a_larger_index_buffer) {
+	CONF_START();
+	if (!IsPsm()) { PsmTest::Skipped() = true; return; }
+	const auto before = Over();
+	bool       slow   = false;
+	for (uint32_t frame = 0; frame < 48; frame++) {
+		Records r = Elsewhere();
+		r.elements = frame < 24 ? 6 : frame < 36 ? 12 : 24;
+		PSM_EQ(Frame(r, {{3, 1, 0, 0, 0}, {6, 1, r.elements - 6, 0, 0}, {3, 1, r.elements - 3, 0, 0}, {r.elements, 1, 0, 0, 0}}, slow), 0xfu);
+		PSM_CHECK(Flip());
+	}
+	for (int i = 0; i < 10; i++) PSM_CHECK(Flip());
+	PSM_EQ(Over(), before);
+	PSM_CHECK(!slow);
 }
 
 static int Body(int argc, char** argv) { return PsmTest::Main(argc, argv); }

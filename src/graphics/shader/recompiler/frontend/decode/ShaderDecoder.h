@@ -884,6 +884,11 @@ enum class CallStateOp : uint32_t {
 	// KYTY_CALL_LEARN (ShaderCalls.h): one payload word, the target pair register, reported to the
 	// dispatch's report set as PartitionDrop does; the lanes stay (they take the skip path).
 	MissReport = 9,
+	// KYTY_CALL_TARGET_SLOTS (ShaderCalls.h): two payload words, the call's target pair register
+	// and a slot index k; sets SCC to whether the pair equals call-target slot k (shader-data dwords
+	// 2k and 2k+1 of the program's call-target block, IR::CallTargetParamBase), which the renderer
+	// fills per dispatch with the guest address of the callee placed for that slot.
+	TargetSlotCompare = 10,
 };
 [[nodiscard]] constexpr uint32_t EncodeCallStateWord(CallStateOp op, uint32_t payload_words) {
 	return 0xbf800000u | (CallStateSoppOpcode << 16u) | (static_cast<uint32_t>(op) << 12u) |
@@ -979,6 +984,10 @@ struct Program {
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
 	bool                     has_bvh = false;
+	// The guest shader hash, when the decoder's caller knows it (KYTY_CFG_ONLY / _DENY gate the CFG
+	// words by it); analysis-only programs leave it unknown.
+	uint64_t shader_hash       = 0;
+	bool     shader_hash_known = false;
 	// The guest TLAS of the native ray tracing patch (RayTracingPatch.h), when applied: the
 	// header address is the 64-bit value at the base of the V# at user data pointer `user_sgpr`
 	// + `vsharp_offset`, plus `header_offset`.

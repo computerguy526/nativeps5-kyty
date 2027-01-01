@@ -6,12 +6,14 @@
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_draw_util.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/shader/recompiler/CodegenOptions.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +23,12 @@ namespace Libs::Graphics::Psm {
 void SetupCodegen();
 
 void SetupCodegen() {
+	// Once: InitDevice calls it before Cache::StartPrepare (prepare threads translate programs and key the
+	// program cache on the codegen identity, which includes this host state), the window set-up again.
+	static std::atomic<bool> done {false};
+	if (!FirstCall(done)) {
+		return;
+	}
 	namespace Recompiler = ShaderRecompiler;
 	namespace Spirv      = ShaderRecompiler::Spirv;
 	// The KYTY_* switches (GetCodegenOptions reads the environment itself). "nvidia" values: off.

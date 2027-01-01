@@ -25,6 +25,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "keel/stall.h"
+
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -36,6 +38,7 @@
 #include "common/guestAddress.h"
 #include "common/liveSwitch.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/psm/psm_gpu_instances.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -61,6 +64,11 @@
 #undef private
 #undef protected
 
+#if defined(KEEL_GPU)
+#include "keel/render.h"
+#endif
+#include "keel/front_eop.h"
+#include "keel/front_hold.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_draw.h"
@@ -68,10 +76,125 @@
 #include "graphics/psm/psm_labels.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_runon.h"
+#include "graphics/psm/psm_slice.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+
+#if defined(KEEL_GPU)
+namespace {
+const Keel::Renderer& KR() { return *Keel::Current(); } // keel/render.h: psm_keel.mm fills it
+} // namespace
+#endif
+
+
+// Fx: what this file needs of the renderer besides the draws. KEEL_GPU: through keel/render.h (stream control, psm_keel.mm);
+// otherwise psm directly (kyty_gpu_psm). Same names, same behaviour: the two libraries share this file.
+namespace Psm = Libs::Graphics::Psm;
+namespace Fx {
+#if defined(KEEL_GPU)
+using BarrierKind = Keel::BarrierKind;
+using FlushCause  = Keel::FlushCause;
+using FlushAnswer = Keel::FlushAnswer;
+using DeferKind   = Keel::DeferKind;
+inline uint64_t CurrentTick() { return KR().current_tick(); }
+inline uint64_t KnownGpuTick() { return KR().known_gpu_tick(); }
+inline uint64_t Activity() { return KR().activity(); }
+inline int64_t  LazyLead() { return KR().lazy_lead(); }
+inline void     WaitTick(uint64_t tick) { KR().wait_tick(tick); }
+inline uint64_t Flush(FlushCause cause, bool force) { return KR().flush(cause, force); }
+inline FlushAnswer SliceEnd(bool idle) { return KR().slice_end(idle); }
+inline uint64_t Backlog() { return KR().backlog(); }
+inline void     NoteFlushHeld() { KR().note_flush_held(); }
+inline void     SetProgressHook(void (*hook)(void*), void* ctx) { KR().set_progress_hook(hook, ctx); }
+inline void     Run(void* box) {
+	auto* op = static_cast<Common::UniqueFunction<void>*>(box);
+	(*op)();
+	delete op;
+}
+inline void DeferPriority(Common::UniqueFunction<void>&& op, DeferKind kind) {
+	KR().defer_priority(Run, new Common::UniqueFunction<void>(std::move(op)), kind);
+}
+inline void Defer(Common::UniqueFunction<void>&& op) { KR().defer(Run, new Common::UniqueFunction<void>(std::move(op))); }
+inline void PopReady() { KR().pop_ready(); }
+inline void PopPending() { KR().pop_pending(); }
+inline void DrainPriority() { KR().drain_priority(); }
+inline void WaitPriority(uint64_t tick) { KR().wait_priority(tick); }
+inline void DrainDraws() { KR().drain_draws(); }
+inline void DrainDrawsForLabel() { KR().drain_draws_for_label(); }
+inline void EndRendering() { KR().end_rendering(); }
+inline void Barrier(BarrierKind kind) { KR().barrier(kind); }
+inline bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) { return KR().label_fill(dst, bytes, value); }
+inline bool TakeQueryClear(uint64_t dst, uint64_t bytes) { return KR().take_query_clear(dst, bytes); }
+inline bool IsGpuWritten(uint64_t addr, uint64_t size) { return KR().is_gpu_written(addr, size); }
+inline void LogGuestWrite(const char* what, uint64_t addr, uint64_t size) { KR().log_guest_write(what, addr, size); }
+inline uint64_t Presents() { return KR().presents(); }
+inline bool IsMapped(uint64_t addr, uint64_t size) { return KR().is_mapped(addr, size); }
+inline bool NoteCpuWrite(uint64_t addr, uint64_t size) { return KR().note_cpu_write(addr, size); }
+inline void Connect(Libs::Graphics::MasterSemaphore& m, bool* pass_open, uint64_t* pass_serial, bool (*recording)()) {
+	Keel::StreamLink link;
+	link.tick = &m.m_current_tick;
+	link.gpu_tick = &m.m_gpu_tick;
+	link.pass_open = pass_open;
+	link.pass_serial = pass_serial;
+	link.front_is_recording_thread = recording;
+	KR().connect(link);
+}
+inline void Disconnect() { KR().disconnect(); }
+#else
+using BarrierKind = Psm::Sync::BarrierKind;
+using FlushCause  = Psm::Sync::FlushCause;
+using FlushAnswer = Psm::FlushAnswer;
+using DeferKind   = Psm::Sync::OpKind;
+inline uint64_t CurrentTick() { return Psm::Sync::CurrentTick(); }
+inline uint64_t KnownGpuTick() { return Psm::Sync::KnownGpuTick(); }
+inline uint64_t Activity() { return Psm::Sync::Activity(); }
+inline int64_t  LazyLead() { return Psm::Sync::FlushState().lazy; }
+inline void     WaitTick(uint64_t tick) { Psm::Sync::Wait(tick, Psm::Sync::WaitReason::Tick); }
+inline uint64_t Flush(FlushCause cause, bool force) { return Psm::Sync::Flush(cause, force); }
+inline FlushAnswer SliceEnd(bool idle) { return Psm::SliceEnd(idle); }
+inline uint64_t Backlog() { return Psm::SliceBacklog(); }
+inline void     NoteFlushHeld() { Psm::Sync::NoteFlushHeld(); }
+inline void     SetProgressHook(void (*hook)(void*), void* ctx) { Psm::Sync::SetProgressHook(hook, ctx); }
+inline void DeferPriority(Common::UniqueFunction<void>&& op, DeferKind kind) { Psm::Sync::DeferPriorityOperation(std::move(op), kind); }
+inline void Defer(Common::UniqueFunction<void>&& op) { Psm::Sync::DeferOperation(std::move(op)); }
+inline void PopReady() { Psm::Sync::PopReadyOperations(); }
+inline void PopPending() { Psm::Sync::PopPendingOperations(); }
+inline void DrainPriority() { Psm::Sync::DrainPriorityOperations(); }
+inline void WaitPriority(uint64_t tick) { Psm::Sync::WaitPriorityOperations(tick); }
+inline void DrainDraws() { Psm::DrainDraws(); }
+inline void DrainDrawsForLabel() { Psm::DrainDrawsForLabel(); }
+inline void EndRendering() {
+	Fx::DrainDraws();
+	if (Psm::PassOpen()) {
+		Psm::EndPass(Psm::EndReason::Other);
+	}
+}
+inline void Barrier(BarrierKind kind) { Psm::DrawBarrier(static_cast<uint32_t>(kind)); } // behind the queued draws
+inline bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) { return Psm::Sync::LabelFill(dst, bytes, value); }
+inline bool TakeQueryClear(uint64_t dst, uint64_t bytes) { return Psm::Sync::TakeQueryClear(dst, bytes); }
+inline bool IsGpuWritten(uint64_t addr, uint64_t size) { return Psm::Memory::IsGpuWritten(addr, size); }
+inline void LogGuestWrite(const char* what, uint64_t addr, uint64_t size) { Psm::Memory::LogGuestWrite(what, addr, size); }
+inline uint64_t Presents() { return Psm::GetCounters().presents.load(std::memory_order_relaxed); }
+inline bool IsMapped(uint64_t addr, uint64_t size) { return Psm::Memory::IsMapped(addr, size); }
+inline bool NoteCpuWrite(uint64_t addr, uint64_t size) { return Psm::Memory::NoteCpuWrite(addr, size); }
+inline void Connect(Libs::Graphics::MasterSemaphore& m, bool* pass_open, uint64_t* pass_serial, bool (*recording)()) {
+	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
+	Psm::Sync::SetTickMirror(&m.m_current_tick, &m.m_gpu_tick);
+	Psm::Sync::SetPassMirror(pass_open, pass_serial);
+	static bool (*front)() = nullptr;
+	front                  = recording;
+	Psm::Sync::SetRecordingThreadCheck([] { return front() || Psm::StageQueue::OnStage(); });
+	Psm::Sync::SetDrawDrain([] { Psm::DrainDraws(); });
+}
+inline void Disconnect() {
+	Psm::Sync::SetTickMirror(nullptr, nullptr);
+	Psm::Sync::SetPassMirror(nullptr, nullptr);
+}
+#endif
+} // namespace Fx
 
 namespace Libs::Graphics {
 
@@ -80,34 +203,27 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
 bool              CommandBuffer::IsInvalid() const { return false; }
 vk::CommandBuffer CommandBuffer::Handle() const { return nullptr; }
-void              CommandBuffer::EndRendering() const {
-	Psm::DrainDraws();
-	if (Psm::PassOpen()) {
-		Psm::EndPass(Psm::EndReason::Other);
-	}
-}
+void              CommandBuffer::EndRendering() const { Fx::EndRendering(); }
 void CommandBuffer::SetDebugInfo(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                  uint64_t) {}
 void CommandBuffer::RequestMemoryBarrier(vk::PipelineStageFlags2, vk::AccessFlags2,
                                          vk::PipelineStageFlags2, vk::AccessFlags2,
                                          BarrierOrigin) const {}
-static void GuestBarrier(Psm::Sync::BarrierKind kind) {
-	Psm::DrawBarrier(static_cast<uint32_t>(kind)); // behind the queued draws
-}
+static void GuestBarrier(Fx::BarrierKind kind) { Fx::Barrier(kind); }
 void CommandBuffer::NoteGuestBarrierKind(GuestBarrierKind kind) const {
 	switch (kind) {
 		case GuestBarrierKind::CsPartialFlush:
-			GuestBarrier(Psm::Sync::BarrierKind::CsPartialFlush);
+			GuestBarrier(Fx::BarrierKind::CsPartialFlush);
 			break;
 		case GuestBarrierKind::GfxPartialFlush:
-			GuestBarrier(Psm::Sync::BarrierKind::PsPartialFlush);
+			GuestBarrier(Fx::BarrierKind::PsPartialFlush);
 			break;
 		case GuestBarrierKind::ReleaseMem:
-			GuestBarrier(Psm::Sync::BarrierKind::ComputeRelease);
+			GuestBarrier(Fx::BarrierKind::ComputeRelease);
 			break;
 		case GuestBarrierKind::CbDbWriteback:
 		case GuestBarrierKind::MetaWriteback:
-			GuestBarrier(Psm::Sync::BarrierKind::AcquireMem); // (noted only)
+			GuestBarrier(Fx::BarrierKind::AcquireMem); // (noted only)
 			break;
 		default: break;
 	}
@@ -136,28 +252,38 @@ CommandScheduler::CommandPool::~CommandPool() {}
 // NPS5_PSM_LAZY_SUBMIT=<lead> (default 2, 0: every slice submits). NPS5_PSM_FLUSH_HOLD=<n> (off):
 // outside passes too, for every kind of flush but a flip's, while n are left (psm_flush.h).
 namespace {
-int64_t LazyLead() { return Psm::Sync::FlushState().lazy; }
+int64_t LazyLead() { return Fx::LazyLead(); }
 uint64_t g_held_activity = 0; // Sync::Activity() when the flush was held
 
-Psm::FlushQuestion FlushState() {
-	Psm::FlushQuestion q = Psm::Sync::FlushState();
-	q.pass               = Psm::PassOpen();
-	q.flip               = Psm::Sync::FlipTick() == Psm::Sync::CurrentTick();
-	return q;
-}
 } // namespace
 static CommandScheduler* g_guest_scheduler = nullptr;
 static bool              HasPendingLabels();
 static void              RegisterPendingLabels();
 static void              NoteEndOfPipeLabel();
 
+// The stall supervisor's question while frames have stopped: the oldest deferred label of the Kyty command processor (try-lock only).
+static bool KytyLabelDebt(void* /*ctx*/, Keel::Stall::Debt& out) {
+	if (g_guest_scheduler == nullptr) return false;
+	auto& gpu = g_guest_scheduler->Context().GetGpu();
+	if (!gpu.HasDeferredLabels() || !gpu.m_queue_mutex.TryLock()) return false;
+	for (const auto& label: gpu.m_deferred_labels) {
+		if (out.id == 0 || label.tick < out.tick) out = {(label.address ^ (label.tick << 20u)) | 1u, label.tick, label.address};
+	}
+	gpu.m_queue_mutex.Unlock();
+	return out.id != 0;
+}
+
 // ---- CommandScheduler -------------------------------------------------------------------------------
-CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role)
+CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, Role role)
     : m_master(graphics, false), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this) {
 	g_guest_scheduler = this;
-	// The front end reads CurrentTick()/KnownGpuTick() inline from these two.
-	Psm::Sync::SetTickMirror(&m_master.m_current_tick, &m_master.m_gpu_tick);
+	Keel::Stall::SetDebtProvider(1, &KytyLabelDebt, nullptr);
+	// KYTY_EOP_TIMESTAMPS=cbtime on psm (NPS5_PSM_EOP_CBTIME, psm_eop_clock.mm), as the Vulkan scheduler makes it.
+	// (Keel: the tick mirror is set in Fx::Connect.)
+	if (role == Role::Guest && EopTimestamps::CbTimeEnabled()) {
+		EopCompletionClock::CreateGuest(graphics, m_master.Handle());
+	}
 	if (LazyLead() > 0) {
 		setenv("KYTY_FLUSH_DEFER", std::to_string(LazyLead()).c_str(), 0);
 		(void)Live::ReloadFromEnvironment("KYTY_FLUSH_DEFER");
@@ -169,15 +295,9 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 	// Never an idle flush inside a render pass.
 	setenv("KYTY_IDLE_FLUSH_PASS", "1", 0);
 	(void)Live::ReloadFromEnvironment("KYTY_IDLE_FLUSH_PASS");
-	Psm::Sync::SetPassMirror(&m_command.m_rendering, &m_command.m_rendering_serial);
-	Psm::Sync::SetRecordingThreadCheck(
-	    [] { return GuestGpu::IsGpuThread() || Psm::StageQueue::OnStage(); });
-	Psm::Sync::SetDrawDrain([] { Psm::DrainDraws(); });
+	Fx::Connect(m_master, &m_command.m_rendering, &m_command.m_rendering_serial, [] { return GuestGpu::IsGpuThread(); });
 }
-CommandScheduler::~CommandScheduler() {
-	Psm::Sync::SetTickMirror(nullptr, nullptr);
-	Psm::Sync::SetPassMirror(nullptr, nullptr);
-}
+CommandScheduler::~CommandScheduler() { Fx::Disconnect(); }
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
                              HW::Shader& shaders) {
@@ -192,94 +312,81 @@ CommandBuffer& CommandScheduler::Current() {
 CommandBuffer& CommandScheduler::BeginCommand() { return m_command; }
 void           CommandScheduler::EndRendering() { m_command.EndRendering(); }
 void           CommandScheduler::Flush() {
-	Psm::DrainDraws();
-	const auto activity = Psm::Sync::Activity();
-	auto       question = FlushState();
+	Fx::DrainDraws();
+	const auto activity = Fx::Activity();
 	// Nothing was recorded since the hold: the GPU thread's idle loop asks (or a queue waits).
-	question.idle = m_flush_held && activity == g_held_activity;
-	const auto answer = Psm::AskFlush(question);
-	if (Psm::Sync::TraceOn()) [[unlikely]] {
-		Psm::Sync::Trace("flush: %s (backlog %llu, pass %d, idle %d)",
-		                 answer == Psm::FlushAnswer::Hold ? "held" : answer == Psm::FlushAnswer::Wait ? "waits" : "commits",
-		                 static_cast<unsigned long long>(question.backlog), question.pass ? 1 : 0, question.idle ? 1 : 0);
-	}
-	switch (answer) {
-		case Psm::FlushAnswer::Hold:
-			m_flush_held    = true;
-			g_held_activity = activity;
-			Psm::Sync::NoteFlushHeld();
-			return;
-		case Psm::FlushAnswer::Wait:
-			Psm::Sync::WaitProgress(100); // new submissions may still join the recording
-			return;
-		case Psm::FlushAnswer::Commit: break;
-	}
-	m_flush_held = false;
-	(void)Psm::Sync::Flush(Psm::Sync::FlushCause::SliceEnd);
+	Keel::Front::HoldTracker hold {m_flush_held, g_held_activity};
+	hold.OnAnswer(Fx::SliceEnd(hold.Idle(activity)), activity);
+	m_flush_held    = hold.held;
+	g_held_activity = hold.held_activity;
 }
 void CommandScheduler::FlushAndWait() {
 	m_flush_held = false;
+#if defined(KEEL_GPU)
+	KR().wait_idle(Keel::WaitReason::Idle);
+#else
 	Psm::Sync::WaitIdle(Psm::Sync::WaitReason::Idle);
+#endif
 }
 void CommandScheduler::Finish() {
 	m_flush_held = false;
+#if defined(KEEL_GPU)
+	KR().wait_idle(Keel::WaitReason::Idle); // the registers stay bound
+#else
 	Psm::Sync::WaitIdle(Psm::Sync::WaitReason::Idle); // the registers stay bound
+#endif
 }
 uint64_t CommandScheduler::Submit(SubmitInfo, bool) {
-	const auto tick = Psm::Sync::Flush(Psm::Sync::FlushCause::Other, true);
+	const auto tick = Fx::Flush(Fx::FlushCause::Other, true);
 	return tick;
 }
-void CommandScheduler::Wait(uint64_t tick) {
-	Psm::Sync::Wait(tick, Psm::Sync::WaitReason::Tick);
-}
+void CommandScheduler::Wait(uint64_t tick) { Fx::WaitTick(tick); }
 void     CommandScheduler::WaitRecorded(uint64_t, bool) {}
 uint64_t CommandScheduler::Backlog() {
 	// The slice-end rule (hold while the GPU has work) and the release of a held flush ask this.
-	return Psm::BacklogFor(FlushState());
+	return Fx::Backlog();
 }
 void CommandScheduler::HoldFlush() { // KYTY_FLUSH_DEFER: a slice ended while the GPU is busy
-	Psm::DrainDraws();
+	Fx::DrainDraws();
 	m_flush_held    = true;
-	g_held_activity = Psm::Sync::Activity();
-	Psm::Sync::NoteFlushHeld();
+	g_held_activity = Fx::Activity();
+	Fx::NoteFlushHeld();
 }
 void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
-	Psm::Sync::SetProgressHook(hook, context);
+	Fx::SetProgressHook(hook, context);
 }
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
                                               PriorityOperationKind                kind) {
-	Psm::DrainDrawsForLabel(); // it belongs to the tick of what the packets before it recorded
+	Fx::DrainDrawsForLabel(); // it belongs to the tick of what the packets before it recorded
 	NoteEndOfPipeLabel();
-	Psm::Sync::DeferPriorityOperation(std::move(operation),
-	                                  kind == PriorityOperationKind::EopInterrupt
-	                                      ? Psm::Sync::OpKind::EopInterrupt
-	                                      : Psm::Sync::OpKind::Generic);
+	Fx::DeferPriority(std::move(operation),
+	                  kind == PriorityOperationKind::EopInterrupt ? Fx::DeferKind::EopInterrupt : Fx::DeferKind::Generic);
 	if (LazyLead() <= 0) {
-		m_priority_tick.store(Psm::Sync::CurrentTick(), std::memory_order_relaxed);
+		m_priority_tick.store(Fx::CurrentTick(), std::memory_order_relaxed);
 	}
 }
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
-	Psm::DrainDraws();
-	Psm::Sync::DeferOperation(std::move(operation));
+	Fx::DrainDraws();
+	Fx::Defer(std::move(operation));
 }
 void CommandScheduler::PopPendingOperations() {
-	Psm::DrainDraws();
-	Psm::Sync::PopPendingOperations();
+	Fx::DrainDraws();
+	Fx::PopPending();
 }
 void CommandScheduler::PopReadyOperations() {
-	Psm::DrainDraws();
-	Psm::Sync::PopReadyOperations();
+	Fx::DrainDraws();
+	Fx::PopReady();
 }
-void CommandScheduler::DrainPriorityOperations() { Psm::Sync::DrainPriorityOperations(); }
+void CommandScheduler::DrainPriorityOperations() { Fx::DrainPriority(); }
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
-	Psm::Sync::WaitPriorityOperations(tick);
+	Fx::WaitPriority(tick);
 }
 void MasterSemaphore::Refresh() {
-	m_current_tick.store(Psm::Sync::CurrentTick(), std::memory_order_release);
-	m_gpu_tick.store(Psm::Sync::KnownGpuTick(), std::memory_order_release);
+	m_current_tick.store(Fx::CurrentTick(), std::memory_order_release);
+	m_gpu_tick.store(Fx::KnownGpuTick(), std::memory_order_release);
 }
 void MasterSemaphore::Wait(uint64_t tick) {
-	Psm::Sync::Wait(tick, Psm::Sync::WaitReason::Tick);
+	Fx::WaitTick(tick);
 	Refresh();
 }
 
@@ -302,7 +409,7 @@ static std::vector<std::pair<uint64_t, uint64_t>> g_gpu_labels;
 // completed (guest threads sleeping on the word wake up then).
 static void RegisterLabel(uint64_t vaddr, uint64_t size, uint64_t value) {
 	auto&      gpu  = g_guest_scheduler->Context().GetGpu();
-	const auto tick = Psm::Sync::CurrentTick();
+	const auto tick = Fx::CurrentTick();
 	{
 		std::lock_guard lock(g_gpu_labels_mutex);
 		g_gpu_labels.emplace_back(vaddr, tick);
@@ -354,7 +461,7 @@ static bool CpuLabelPending(uint64_t vaddr, uint64_t size) {
 // Behind the end-of-pipe labels written so far, the same way (CommandProcessor::TryDeferLabel).
 static void DeferLabelWrite(uint64_t vaddr, uint64_t size, uint64_t value) {
 	auto&      gpu  = g_guest_scheduler->Context().GetGpu();
-	const auto tick = Psm::Sync::CurrentTick();
+	const auto tick = Fx::CurrentTick();
 	gpu.AddDeferredLabel(vaddr, static_cast<uint32_t>(size), tick, value, true);
 	g_guest_scheduler->DeferPriorityOperation([&gpu, vaddr, size, value, tick] {
 		const bool sent = gpu.TrySendCommand([&gpu, vaddr, size, value, tick] {
@@ -390,7 +497,7 @@ static bool LabelLogOn() {
 	}
 	static const int64_t at = Psm::EnvInt("NPS5_PSM_LABEL_LOG_AT", 900);
 	return static_cast<int64_t>(
-	           Psm::GetCounters().presents.load(std::memory_order_relaxed)) >= at;
+	           Fx::Presents()) >= at;
 }
 
 static void LogLabel(const char* who, uint64_t vaddr, uint64_t size, uint64_t value) {
@@ -410,11 +517,11 @@ static void LogLabel(const char* who, uint64_t vaddr, uint64_t size, uint64_t va
 		return;
 	}
 	const auto present =
-	    static_cast<unsigned long long>(Psm::GetCounters().presents.load(std::memory_order_relaxed));
-	const auto tick = static_cast<unsigned long long>(Psm::Sync::CurrentTick());
-	const auto done = static_cast<unsigned long long>(Psm::Sync::KnownGpuTick());
+	    static_cast<unsigned long long>(Fx::Presents());
+	const auto tick = static_cast<unsigned long long>(Fx::CurrentTick());
+	const auto done = static_cast<unsigned long long>(Fx::KnownGpuTick());
 	const auto read = [](uint64_t address, uint32_t& out) {
-		if (!Psm::Memory::IsMapped(address, 4)) {
+		if (!Fx::IsMapped(address, 4)) {
 			return false;
 		}
 		out = *Guest::Ptr<const volatile uint32_t>(address);
@@ -457,14 +564,35 @@ static void LogLabel(const char* who, uint64_t vaddr, uint64_t size, uint64_t va
 // NPS5_PSM_LABELS=auto (psm_labels.h): the same for every reset, and for every stream write of a
 // word that the game's CPU writes too (found out from memory holding a value the stream never
 // wrote). Everything else as in split. Log: "[psm] labels: ..." (LabelStatsLine).
+//
+// NPS5_PSM_LABEL_WAITED=1 (off): record-time writes only for words that a WAIT_REG_MEM has named (psm_labels.h): a
+// label-sized 0 that resets GPU-written data stays in the stream's order.
 static Psm::Labels::Policy& LabelPolicy() {
 	static Psm::Labels::Policy policy(Psm::Labels::ParseMode(std::getenv("NPS5_PSM_LABELS")) ==
 	                                          Psm::Labels::Mode::Auto
 	                                      ? Psm::Labels::Mode::Auto
 	                                      : Psm::Labels::Mode::Split,
 	                                  Psm::EnvBool("NPS5_PSM_LABEL_RESET", false));
+	static const bool waited = [] {
+		const bool on = Psm::EnvBool("NPS5_PSM_LABEL_WAITED", false);
+		policy.SetWaitedOnly(on);
+		if (on) {
+			PSM_LOG("labels: record-time writes only for words a wait has named (NPS5_PSM_LABEL_WAITED=1)");
+		}
+		return on;
+	}();
+	(void)waited;
 	return policy;
 }
+
+namespace Psm::Labels {
+void NoteWait(uint64_t address) noexcept {
+	static const bool on = Psm::EnvBool("NPS5_PSM_LABEL_WAITED", false);
+	if (on) [[unlikely]] {
+		LabelPolicy().OnWait(address);
+	}
+}
+} // namespace Psm::Labels
 
 static void LabelStatsLine(bool force) {
 	static std::atomic<uint64_t> calls {0};
@@ -475,21 +603,22 @@ static void LabelStatsLine(bool force) {
 	const auto stats = LabelPolicy().GetStats();
 	PSM_LOG("labels: %s | record-time resets %llu, record-time class writes %llu, timeline %llu, "
 	        "behind end-of-pipe %llu | words the game's CPU writes %llu, timeline writes over such "
-	        "a word %llu",
+	        "a word %llu | kept on the timeline, no wait names the word %llu%s",
 	        LabelPolicy().GetMode() == Psm::Labels::Mode::Auto ? "auto" : "split",
 	        static_cast<unsigned long long>(stats.cpu_now_reset),
 	        static_cast<unsigned long long>(stats.cpu_now_class),
 	        static_cast<unsigned long long>(stats.timeline),
 	        static_cast<unsigned long long>(stats.behind),
 	        static_cast<unsigned long long>(stats.cpu_words),
-	        static_cast<unsigned long long>(stats.late_risk));
+	        static_cast<unsigned long long>(stats.late_risk),
+	        static_cast<unsigned long long>(stats.unwaited), LabelPolicy().WaitedOnly() ? "" : " (rule off)");
 }
 
 // Where a stream write (WRITE_DATA, DMA fill) of the label word goes.
 static Psm::Labels::Action DecideLabel(uint64_t vaddr, uint64_t size, uint64_t value) {
 	const bool eop         = CpuLabelPending(vaddr, size);
-	const bool gpu_written = !Psm::Memory::IsMapped(vaddr, size) ||
-	                         Psm::Memory::IsGpuWritten(vaddr, size);
+	const bool gpu_written = !Fx::IsMapped(vaddr, size) ||
+	                         Fx::IsGpuWritten(vaddr, size);
 	const bool timeline =
 	    !eop && g_guest_scheduler->Context().GetGpu().DeferredLabelTick(vaddr, size) != 0;
 	uint64_t memory = 0;
@@ -563,7 +692,8 @@ static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
 	}
 	switch (DecideLabel(vaddr, size, wide)) {
 		case Psm::Labels::Action::CpuNow:
-			(void)Psm::Memory::NoteCpuWrite(vaddr, size);
+			Fx::LogGuestWrite("a label at record time", vaddr, size);
+			(void)Fx::NoteCpuWrite(vaddr, size);
 			std::memcpy(Guest::Ptr<void>(vaddr), &wide, size);
 			if (value != 0) {
 				LibKernel::SyncOnAddress::WakeAfterEmulatorWrite(
@@ -573,7 +703,7 @@ static bool FillLabel(uint64_t vaddr, uint64_t size, uint32_t value) {
 		case Psm::Labels::Action::BehindLabel: DeferLabelWrite(vaddr, size, wide); return true;
 		case Psm::Labels::Action::Timeline: break;
 	}
-	if (!Psm::Sync::LabelFill(vaddr, size, value)) {
+	if (!Fx::LabelFill(vaddr, size, value)) {
 		return false;
 	}
 	RegisterLabel(vaddr, size, wide);
@@ -590,8 +720,8 @@ struct PendingLabel {
 static std::vector<PendingLabel> g_pending_labels; // the GPU thread's
 
 static bool WriteLabel(uint64_t vaddr, const uint32_t* data, uint64_t size) {
-	if ((size != 4u && size != 8u) || !SplitLabels() || !Psm::Sync::LabelFill(vaddr, 4u, data[0]) ||
-	    (size == 8u && !Psm::Sync::LabelFill(vaddr + 4u, 4u, data[1]))) {
+	if ((size != 4u && size != 8u) || !SplitLabels() || !Fx::LabelFill(vaddr, 4u, data[0]) ||
+	    (size == 8u && !Fx::LabelFill(vaddr + 4u, 4u, data[1]))) {
 		return false;
 	}
 	uint64_t value = 0;
@@ -619,14 +749,22 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (!is_gds && FillLabel(vaddr, size, value)) {
 		return;
 	}
+#if defined(KEEL_GPU)
+	KR().fill(vaddr, size, value, is_gds);
+#else
 	Psm::Sync::FillBuffer(vaddr, size, value, is_gds);
+#endif
 }
 void BufferCache::CopyBuffer(uint64_t dst, uint64_t src, uint64_t size, bool dst_gds,
                              bool src_gds) {
+#if defined(KEEL_GPU)
+	KR().copy(dst, src, size, dst_gds, src_gds);
+#else
 	Psm::Sync::CopyBuffer(dst, src, size, dst_gds, src_gds);
+#endif
 }
 bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size) {
-	if (Psm::Sync::TakeQueryClear(vaddr, size)) {
+	if (Fx::TakeQueryClear(vaddr, size)) {
 		return true;
 	}
 	if (size == 4u || size == 8u) {
@@ -638,22 +776,42 @@ bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t
 			return false; // the caller defers it behind that label (CpVisibleLabelOverlaps), or writes it
 		}
 	}
+	#if defined(KEEL_GPU)
+	return WriteLabel(vaddr, data, size) || KR().write_data(vaddr, data, size);
+#else
 	return WriteLabel(vaddr, data, size) || Psm::Sync::TryWriteDataGpu(vaddr, data, size);
+#endif
 }
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool, bool) {
+#if defined(KEEL_GPU)
+	(void)KR().on_cpu_read(vaddr, size);
+#else
 	(void)Psm::Sync::OnCpuRead(vaddr, size);
+#endif
 }
 // "GPU dirty": uncompleted GPU work writes the bytes (guest memory is zero copy: once the tick
 // completed they are in it). The CP then waits for it (SynchronizeGpuBackingForRead) or lets the
 // GPU read them (indirect arguments).
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	return KR().gpu_write_pending(vaddr, size);
+#else
 	return Psm::Sync::GpuWritePending(vaddr, size);
+#endif
 }
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
+#if defined(KEEL_GPU)
+	return KR().gpu_write_pending(vaddr, size);
+#else
 	return Psm::Sync::GpuWritePending(vaddr, size);
+#endif
 }
 bool BufferCache::IsRegionGpuModifiedRelaxed(uint64_t vaddr, uint64_t size) const {
+#if defined(KEEL_GPU)
+	return KR().gpu_write_pending(vaddr, size);
+#else
 	return Psm::Sync::GpuWritePending(vaddr, size);
+#endif
 }
 bool BufferCache::HasPendingBackingPublication(uint64_t, uint64_t) const { return false; }
 void BufferCache::WaitBackingPublications(uint64_t, uint64_t) {}
@@ -733,55 +891,74 @@ uint64_t ReadReferenceClock() {
 }
 
 void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t context_id) {
-	GuestBarrier(Psm::Sync::BarrierKind::GfxEop);
+	GuestBarrier(Fx::BarrierKind::GfxEop);
 	auto& renderer = buffer.GetContext();
 	renderer.GetCommandScheduler().DeferPriorityOperation(
 	    [&renderer, event_id, context_id] { renderer.TriggerInterrupt(event_id, context_id); },
 	    CommandScheduler::PriorityOperationKind::EopInterrupt);
 }
 
-static void Eop() {
-	GuestBarrier(Psm::Sync::BarrierKind::GfxEop);
-}
-
 static uint64_t At(const void* label) { return reinterpret_cast<uint64_t>(label); }
 
-void WriteAtEndOfPipe32(uint64_t, CommandBuffer&, uint32_t* dst, uint32_t value) {
-	LogLabel("eop", At(dst), 4, value);
-	Eop();
+// The twelve variants are one thing: what they do is data (keel/front_eop.h, EopPlanFor): a GFX end-of-pipe barrier now, then
+// on the completion runner of the tick an interrupt and/or the completion of a flip request.
+void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id);
+static void RunEop(Keel::Front::EopVariant variant, CommandBuffer& buffer, uint64_t label, uint64_t value, int event_id,
+                   uint32_t context_id, uint64_t request_id) {
+	const auto plan = Keel::Front::EopPlanFor(variant);
+	if (plan.log != Keel::Front::EopLog::None) {
+		LogLabel(plan.log == Keel::Front::EopLog::Eop ? "eop" : "eop-int", label, plan.log_bytes, value);
+	}
+	if (plan.barrier) {
+		GuestBarrier(Fx::BarrierKind::GfxEop);
+	}
+	auto& renderer = buffer.GetContext();
+	if (plan.flip && plan.interrupt) { // flip first, then the interrupt (context 0)
+		renderer.GetCommandScheduler().DeferPriorityOperation([&renderer, event_id, request_id] {
+			CompleteFlipFromRunner(renderer, request_id);
+			renderer.TriggerInterrupt(event_id, 0);
+		});
+	} else if (plan.flip) {
+		renderer.GetCommandScheduler().DeferPriorityOperation(
+		    [&renderer, request_id] { CompleteFlipFromRunner(renderer, request_id); });
+	} else if (plan.interrupt) {
+		renderer.GetCommandScheduler().DeferPriorityOperation(
+		    [&renderer, event_id, context_id] { renderer.TriggerInterrupt(event_id, context_id); },
+		    CommandScheduler::PriorityOperationKind::EopInterrupt);
+	}
 }
-void WriteAtEndOfPipe64(uint64_t, CommandBuffer&, uint64_t* dst, uint64_t value) {
-	LogLabel("eop", At(dst), 8, value);
-	Eop();
+
+using Keel::Front::EopVariant;
+void WriteAtEndOfPipe32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value) {
+	RunEop(EopVariant::Write32, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeGds32(uint64_t, CommandBuffer&, uint32_t*, uint32_t, uint32_t) { Eop(); }
-void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer&, uint32_t* dst, uint32_t value) {
-	LogLabel("eop", At(dst), 4, value);
-	Eop();
+void WriteAtEndOfPipe64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value) {
+	RunEop(EopVariant::Write64, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer&, uint64_t* dst, uint64_t value) {
-	LogLabel("eop", At(dst), 8, value);
-	Eop();
+void WriteAtEndOfPipeGds32(uint64_t, CommandBuffer& b, uint32_t*, uint32_t, uint32_t) {
+	RunEop(EopVariant::WriteGds32, b, 0, 0, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& buffer, uint32_t* dst, uint32_t value,
-                                     int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 4, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithWriteBack32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value) {
+	RunEop(EopVariant::WriteBack32, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& buffer, uint64_t* dst, uint64_t value,
-                                     int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 8, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithWriteBack64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value) {
+	RunEop(EopVariant::WriteBack64, b, At(dst), value, 0, 0, 0);
 }
-void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& buffer, uint32_t* dst,
-                                              uint32_t value, int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 4, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithInterrupt32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value, int event_id,
+                                     uint32_t context_id) {
+	RunEop(EopVariant::Interrupt32, b, At(dst), value, event_id, context_id, 0);
 }
-void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& buffer, uint64_t* dst,
-                                              uint64_t value, int event_id, uint32_t context_id) {
-	LogLabel("eop-int", At(dst), 8, value);
-	TriggerEopEventAtEndOfPipe(buffer, event_id, context_id);
+void WriteAtEndOfPipeWithInterrupt64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value, int event_id,
+                                     uint32_t context_id) {
+	RunEop(EopVariant::Interrupt64, b, At(dst), value, event_id, context_id, 0);
+}
+void WriteAtEndOfPipeWithInterruptWriteBack32(uint64_t, CommandBuffer& b, uint32_t* dst, uint32_t value, int event_id,
+                                              uint32_t context_id) {
+	RunEop(EopVariant::InterruptWriteBack32, b, At(dst), value, event_id, context_id, 0);
+}
+void WriteAtEndOfPipeWithInterruptWriteBack64(uint64_t, CommandBuffer& b, uint64_t* dst, uint64_t value, int event_id,
+                                              uint32_t context_id) {
+	RunEop(EopVariant::InterruptWriteBack64, b, At(dst), value, event_id, context_id, 0);
 }
 
 void ServiceBdaFenceFlips(RenderContext&) {}
@@ -792,6 +969,12 @@ void CompleteFlipFromRunner(RenderContext& renderer, uint64_t request_id) {
 
 uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int flip_mode,
                              int64_t flip_arg) {
+	if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::FlipSlot)) [[unlikely]] {
+		Keel::Stall::Scope stall(Keel::Stall::Site::FlipSlot, static_cast<uint64_t>(handle), 1);
+		PSM_LOG("NPS5_STALL_INJECT flipslot: the flip queue stays full, the slot wait does not come back (test)");
+		Keel::Stall::Inject::Hold();
+	}
+	Keel::Stall::LazyScope full; // the whole wait for a slot, all its retries
 	for (;;) {
 		uint64_t   request_id = 0;
 		auto&      video_out  = buffer.GetContext().GetVideoOut();
@@ -806,28 +989,21 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 			     "\n",
 			     result, handle, index, flip_mode, flip_arg);
 		}
+		full.Note(Keel::Stall::Site::FlipSlot, static_cast<uint64_t>(handle), 0);
 		video_out.WaitForSubmitSlot(handle);
 	}
 }
 
-void WriteAtEndOfPipeOnlyFlip(uint64_t, CommandBuffer& buffer, int, int, int, int64_t,
-                              uint64_t request_id) {
-	auto& renderer = buffer.GetContext();
-	renderer.GetCommandScheduler().DeferPriorityOperation(
-	    [&renderer, request_id] { CompleteFlipFromRunner(renderer, request_id); });
+void WriteAtEndOfPipeOnlyFlip(uint64_t, CommandBuffer& buffer, int, int, int, int64_t, uint64_t request_id) {
+	RunEop(EopVariant::OnlyFlip, buffer, 0, 0, 0, 0, request_id);
 }
-void WriteAtEndOfPipeWithFlip32(uint64_t id, CommandBuffer& buffer, uint32_t*, uint32_t, int handle,
-                                int index, int flip_mode, int64_t flip_arg, uint64_t request_id) {
-	WriteAtEndOfPipeOnlyFlip(id, buffer, handle, index, flip_mode, flip_arg, request_id);
+void WriteAtEndOfPipeWithFlip32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t, int, int, int, int64_t,
+                                uint64_t request_id) {
+	RunEop(EopVariant::Flip32, buffer, 0, 0, 0, 0, request_id);
 }
-void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t, CommandBuffer& buffer, uint32_t*,
-                                                  uint32_t, int, int, int, int64_t,
-                                                  uint64_t request_id, int event_id) {
-	auto& renderer = buffer.GetContext();
-	renderer.GetCommandScheduler().DeferPriorityOperation([&renderer, event_id, request_id] {
-		CompleteFlipFromRunner(renderer, request_id);
-		renderer.TriggerInterrupt(event_id, 0);
-	});
+void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t, CommandBuffer& buffer, uint32_t*, uint32_t, int, int, int,
+                                                  int64_t, uint64_t request_id, int event_id) {
+	RunEop(EopVariant::InterruptWriteBackFlip32, buffer, 0, 0, event_id, 0, request_id);
 }
 
 static void InterruptEventResetFunc(LibKernel::EventQueue::KernelEqueueEvent* event) {
@@ -876,8 +1052,13 @@ int DeleteEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue e
 
 void ReadGds(const Buffer&, uint32_t* dst, uint32_t dw_offset, uint32_t dw_size) {
 	// dst is the packet's: a guest address.
+#if defined(KEEL_GPU)
+	(void)KR().note_cpu_write(reinterpret_cast<uint64_t>(dst), uint64_t {dw_size} * 4u);
+	KR().read_gds(Guest::Host(dst), dw_offset, dw_size);
+#else
 	(void)Psm::Memory::NoteCpuWrite(reinterpret_cast<uint64_t>(dst), uint64_t {dw_size} * 4u);
 	Psm::Sync::ReadGds(Guest::Host(dst), dw_offset, dw_size);
+#endif
 }
 
 } // namespace Sync
@@ -898,7 +1079,7 @@ PSM_OFF(4, "__ZN4Libs8Graphics10LowLatency14NoteFlipPacketEv")
 PSM_OFF(5, "__ZN4Libs8Graphics13NoteCubeFrameEv")
 PSM_OFF(6, "__ZN4Libs8Graphics9MovieLean6ActiveEv")
 PSM_OFF(7, "__ZN4Libs8Graphics8DrawPrep13UntouchedModeEv")
-PSM_OFF(8, "__ZN4Libs8Graphics13EopTimestamps7GetModeEv")
+// 8 EopTimestamps::GetMode: psm_eop_clock.mm (NPS5_PSM_EOP_CBTIME)
 PSM_OFF(9, "__ZN4Libs8Graphics14GpuBreadcrumbs10NoteShaderEyy")
 PSM_OFF(10, "__ZN4Libs8Graphics9MovieLean10NoteShaderEyy")
 PSM_OFF(11, "__ZN4Libs8Graphics11BufferCache22FinishBdaLazyCompletedEb")
@@ -913,6 +1094,13 @@ PSM_OFF(19, "__ZN4Libs8Graphics20RenderDocOnGuestFlipERNS0_13RenderContextE")
 PSM_OFF(20, "__ZN4Libs8Graphics13GpuOpProfiler11OnGuestFlipEv")
 PSM_OFF(21, "__ZN4Libs8Graphics9GpuTiming11OnGuestFlipEv")
 PSM_OFF(22, "__ZN4Libs8Graphics13EopTimestamps11OnGuestFlipEv")
-PSM_OFF(23, "__ZN4Libs8Graphics14RenderExecutor23GpuInstanceCountEnabledEv")
+// 23 RenderExecutor::GpuInstanceCountEnabled: below (NPS5_PSM_GPU_INSTANCES)
 PSM_OFF(24, "__ZN4Libs8Graphics8ImageOps8ValidateERKNS0_9ImageInfoE")
 #undef PSM_OFF
+// NPS5_PSM_GPU_INSTANCES=1/2 (psm_gpu_instances.h; default off as before): the front end hands a draw that inherits a native
+// indirect draw's instance count the count's guest address, and psm reads it on the GPU (keel_gpu too: psm_keel_convert.h carries the address).
+extern "C" uint64_t psm_gpu_instance_count_enabled() __asm__("__ZN4Libs8Graphics14RenderExecutor23GpuInstanceCountEnabledEv");
+extern "C" uint64_t psm_gpu_instance_count_enabled() {
+	static const uint64_t on = Libs::Graphics::Psm::GpuInstances::ParseWord(std::getenv("NPS5_PSM_GPU_INSTANCES")) != 0 ? 1u : 0u;
+	return on;
+}

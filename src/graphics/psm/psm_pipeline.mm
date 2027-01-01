@@ -1,6 +1,9 @@
 // psmetal: render pipeline and depth-stencil state caches (psm_pipeline.h).
 
+#include "graphics/psm/psm_buildwatch.h"
+#include "graphics/psm/psm_compile_gate.h"
 #include "graphics/psm/psm_pipeline.h"
+#include "keel/stall.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
@@ -8,6 +11,7 @@
 #include "graphics/psm/psm_cache_state.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_jobs.h"
+#include "graphics/psm/psm_output_adapt.h"
 
 #include <array>
 #include <atomic>
@@ -181,16 +185,37 @@ bool MeshRefused(NSError* error) {
 // vs, fs: the modules the two functions are from.
 void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MTLFunction> fragment, const ShaderModule* vs,
              const ShaderModule* fs) {
+	if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Build)) [[unlikely]] {
+		std::fprintf(stderr, "[psm] NPS5_STALL_INJECT build: this pipeline's compile does not come back (test)\n");
+		Keel::Stall::Inject::Hold();
+	}
 	auto&                      s     = S();
 	const auto                 begin = NowNs();
 	NSError*                   error = nil;
 	id<MTLRenderPipelineState> pipeline = nil;
 	const char* const          problem  = Cache::BlendProblem(key);
+	const bool                 adapt    = OutputAdapt::AdaptOutputsEnabled() && fs != nullptr &&
+	                                      (key.VariantKind() == PipelineKey::SwapOutputs ||
+	                                       OutputAdapt::NeedsAdapt(key.color_format, fs->refl.color_type));
+	const uint32_t* const      adapt_fmts = adapt ? key.color_format : nullptr;
+	// NPS5_PSM_COMPILE_GATE: the pipeline's compile (and any linked or variant library it makes) waits until its memory
+	// fits beside the others; counted by the two texts.
+	CompileGate::Scope gate(TheCompileGate(), (vs != nullptr ? vs->msl_bytes : 0) + (fs != nullptr ? fs->msl_bytes : 0));
+	id<MTLFunction> mesh_fragment = fragment;
+	if (problem == nullptr && key.mesh != 0 && key.OwnFunctions()) {
+		mesh_fragment = VariantFunctions(vs, fs, key.variant, adapt_fmts).fragment;
+	} else if (problem == nullptr && key.mesh != 0 && adapt) {
+		if (id<MTLFunction> adapted = AdaptFragmentFunction(fs, key.color_format); adapted != nil) {
+			mesh_fragment = adapted;
+		}
+	}
 	if (problem != nullptr) { // (Metal would end the process)
+	} else if (key.mesh != 0 && mesh_fragment == nil && key.OwnFunctions()) {
+		error = [NSError errorWithDomain:@"psm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"no such variant of a mesh shader's pipeline"}];
 	} else if (key.mesh != 0) {
 		auto* d                     = [MTLMeshRenderPipelineDescriptor new];
 		d.meshFunction              = vertex;
-		d.fragmentFunction          = fragment != nil ? fragment : EmptyFragment();
+		d.fragmentFunction          = mesh_fragment != nil ? mesh_fragment : EmptyFragment();
 		d.rasterSampleCount         = key.samples;
 		d.alphaToCoverageEnabled    = key.alpha_to_coverage != 0;
 		for (uint32_t i = 0; i < 8; i++) {
@@ -226,9 +251,15 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 		}
 	} else {
 		const bool own    = key.OwnFunctions();
-		const auto linked = own ? VariantFunctions(vs, fs, key.variant) : LinkFunctions(vs, fs);
+		const auto linked = own ? VariantFunctions(vs, fs, key.variant, adapt_fmts) : LinkFunctions(vs, fs, adapt_fmts);
+		id<MTLFunction> base_fragment = fragment;
+		if (!own && linked.vertex == nil && adapt) {
+			if (id<MTLFunction> adapted = AdaptFragmentFunction(fs, key.color_format); adapted != nil) {
+				base_fragment = adapted;
+			}
+		}
 		auto*      d      = linked.vertex != nil ? MakePipelineDescriptor(key, linked.vertex, linked.fragment)
-		                                         : MakePipelineDescriptor(key, vertex, fragment);
+		                                         : MakePipelineDescriptor(key, vertex, base_fragment);
 		id<MTLBinaryArchive> archive = nil;
 		{
 			std::lock_guard lock(s.mutex);
@@ -249,14 +280,23 @@ void Compile(Entry* entry, const PipelineKey& key, id<MTLFunction> vertex, id<MT
 			s.archive_hits.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			error    = nil;
+			const auto watch = BuildWatch::Begin(BuildWatch::Kind::RenderPipeline, key.vertex_key, 0, linked.vertex != nil ? "linked vs+ps" : "vs+ps");
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
+			BuildWatch::End(watch);
 		}
 		if (pipeline == nil && linked.vertex != nil && !own) {
 			PSM_LOG("link: vs %016llx ps %016llx used as they are: %s", static_cast<unsigned long long>(key.vertex_key),
 			        static_cast<unsigned long long>(key.fragment_key), error != nil ? error.localizedDescription.UTF8String : "?");
-			d        = MakePipelineDescriptor(key, vertex, fragment);
+			if (adapt) {
+				if (id<MTLFunction> adapted = AdaptFragmentFunction(fs, key.color_format); adapted != nil) {
+					base_fragment = adapted;
+				}
+			}
+			d        = MakePipelineDescriptor(key, vertex, base_fragment);
 			error    = nil;
+			const auto watch = BuildWatch::Begin(BuildWatch::Kind::RenderPipeline, key.vertex_key, 0, "vs+ps (unlinked)");
 			pipeline = [Device() newRenderPipelineStateWithDescriptor:d error:&error];
+			BuildWatch::End(watch);
 		}
 		if (pipeline != nil && s.archive_url != nil) {
 			std::lock_guard lock(s.mutex);
@@ -563,7 +603,8 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			id<MTLFunction>        fs    = fragment != nullptr ? fragment->function : nil;
 			s.requested.fetch_add(1, std::memory_order_relaxed);
 			if (wait_ms < 0) {
-				Jobs::WaitScope waiting;
+				Jobs::WaitScope    waiting;
+				Keel::Stall::Scope stall(Keel::Stall::Site::Build, normal.vertex_key, 1);
 				Compile(entry.get(), normal, vs, fs, vertex, fragment);
 			} else {
 				entry->job = Jobs::ThePool().Submit(Jobs::Need::Soon, [entry, normal, vs, fs, vertex, fragment] {
@@ -588,6 +629,7 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 			return slot->state.load(std::memory_order_acquire) != PipelineState::Pending;
 		};
 		if (wait_ms < 0) {
+			Keel::Stall::Scope stall(Keel::Stall::Site::Build, key.vertex_key, 2);
 			s.done_cv.wait(lock, done);
 		} else {
 			s.done_cv.wait_for(lock, std::chrono::milliseconds(wait_ms), done);
@@ -595,6 +637,43 @@ id<MTLRenderPipelineState> GetRenderPipeline(const PipelineKey& key, const Shade
 		state = slot->state.load(std::memory_order_acquire);
 	}
 	return state == PipelineState::Ready ? slot->pipeline : nil;
+}
+
+id<MTLRenderPipelineState> SparePipeline(const PipelineKey& key, const ShaderModule* vertex, const ShaderModule* fragment) {
+	auto& s    = S();
+	auto& slot = s.pipelines[key];
+	if (slot == nullptr) {
+		const PipelineKey normal = Cache::NormalizeKey(key);
+		bool              mine   = false;
+		{
+			std::lock_guard lock(s.normal_mutex);
+			auto&           known = s.normal[normal];
+			if (known == nullptr) {
+				known = std::make_shared<Entry>();
+				mine  = true;
+			}
+			slot = known;
+		}
+		if (mine) {
+			std::shared_ptr<Entry> entry = slot;
+			id<MTLFunction>        vs    = vertex->function;
+			id<MTLFunction>        fs    = fragment != nullptr ? fragment->function : nil;
+			s.requested.fetch_add(1, std::memory_order_relaxed);
+			entry->job = Jobs::ThePool().Submit(Jobs::Need::Spare, [entry, normal, vs, fs, vertex, fragment] {
+				@autoreleasepool {
+					Compile(entry.get(), normal, vs, fs, vertex, fragment);
+				}
+			});
+		}
+	}
+	if (slot->state.load(std::memory_order_acquire) != PipelineState::Ready) {
+		return nil;
+	}
+	if (!slot->used) {
+		slot->used = true;
+		NoteUse(*slot, Cache::NormalizeKey(key), *vertex, fragment, true);
+	}
+	return slot->pipeline;
 }
 
 bool RenderPipelineBuilt(const PipelineKey& key) {
@@ -641,7 +720,7 @@ PipelineCounters GetPipelineCounters() {
 	c.requested  = s.requested.load(std::memory_order_relaxed);
 	c.ready      = s.ready.load(std::memory_order_relaxed);
 	c.failed     = s.failed.load(std::memory_order_relaxed);
-	c.pending    = c.requested - std::min(c.requested, c.ready + c.failed);
+	c.pending    = PendingOf(c.requested, c.ready, c.failed);
 	c.compile_ns   = s.compile_ns.load(std::memory_order_relaxed);
 	c.archive_hits = s.archive_hits.load(std::memory_order_relaxed);
 	{

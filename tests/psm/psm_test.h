@@ -45,6 +45,11 @@ inline bool& Skipped() {
 	static bool skipped = false;
 	return skipped;
 }
+// Optional per-case hook (phase 0 before the case, 1 after; the conformance host prints which command processor ran).
+inline void (*&CaseHook())(const char* name, int phase) {
+	static void (*hook)(const char*, int) = nullptr;
+	return hook;
+}
 struct Register {
 	Register(const char* name, void (*fn)()) { Cases().push_back({name, fn}); }
 };
@@ -60,7 +65,9 @@ inline int Main(int argc, char** argv) {
 		}
 		const int before = Failures();
 		Skipped()        = false;
+		if (CaseHook() != nullptr) CaseHook()(c.name, 0);
 		c.fn();
+		if (CaseHook() != nullptr) CaseHook()(c.name, 1);
 		std::printf("%s %s\n", Failures() != before ? "FAIL" : Skipped() ? "SKIP" : "ok  ", c.name);
 	}
 	std::printf("%zu cases, %d checks, %d failures\n", Cases().size(), Checks(), Failures());

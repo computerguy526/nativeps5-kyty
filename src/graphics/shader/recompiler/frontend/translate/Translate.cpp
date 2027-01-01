@@ -270,18 +270,7 @@ IR::Value Translator::ReadOperand(const Decoder::Operand& operand, IR::Type type
 		return ir.INotEqual(ReadRawU32(operand), IR::U32(IR::Value(0u)));
 	}
 	if (type == IR::Type::U64 || type == IR::Type::F64) {
-		auto pair = ReadU32Pair(operand);
-		if (type == IR::Type::F64) {
-			if (operand.kind == Decoder::OperandKind::LiteralConstant) {
-				pair = {IR::U32(IR::Value(0u)), IR::U32(IR::Value(operand.value))};
-			}
-			if (operand.absolute) {
-				pair[1] = ir.BitwiseAnd(pair[1], IR::U32(IR::Value(0x7fffffffu)));
-			}
-			if (operand.negate) {
-				pair[1] = ir.BitwiseXor(pair[1], IR::U32(IR::Value(0x80000000u)));
-			}
-		}
+		const auto pair = type == IR::Type::F64 ? ReadF64Pair(operand) : ReadU32Pair(operand);
 		const auto bits = ir.ConstructU64(pair[0], pair[1]);
 		return type == IR::Type::F64 ? ir.Emit(IR::ValueOpcode::BitCastF64U64, {bits}) : IR::Value(bits);
 	}
@@ -426,6 +415,20 @@ IR::F32 Translator::ApplyF32ResultModifiers(const Decoder::Operand& operand, IR:
 		value = IR::F32(ir.Emit(IR::ValueOpcode::FPSaturate32, {value}));
 	}
 	return value;
+}
+
+std::array<IR::U32, 2> Translator::ReadF64Pair(const Decoder::Operand& operand) {
+	auto pair = ReadU32Pair(operand);
+	if (operand.kind == Decoder::OperandKind::LiteralConstant) {
+		pair = {IR::U32(IR::Value(0u)), IR::U32(IR::Value(operand.value))};
+	}
+	if (operand.absolute) {
+		pair[1] = ir.BitwiseAnd(pair[1], IR::U32(IR::Value(0x7fffffffu)));
+	}
+	if (operand.negate) {
+		pair[1] = ir.BitwiseXor(pair[1], IR::U32(IR::Value(0x80000000u)));
+	}
+	return pair;
 }
 
 void Translator::WriteOperand(const Decoder::Operand& operand, IR::Value value) {

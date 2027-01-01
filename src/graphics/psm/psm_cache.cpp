@@ -601,6 +601,10 @@ bool UsedIn(const Records& records, const Records::Item& item, const std::string
 	return usage == nullptr || usage->levels.empty() || std::ranges::find(usage->levels, scene) != usage->levels.end();
 }
 
+bool HoldsList(bool prepared, bool prepare_run, bool warm_hold, const Records& journal) {
+	return prepare_run || !prepared || (warm_hold && FirstScene(journal).empty());
+}
+
 // --- diagnostics ---------------------------------------------------------------------------------
 
 std::string ExplainMiss(const ShaderRecord& live, const Records& known) {
@@ -776,6 +780,58 @@ bool Store::Put(uint64_t key, uint64_t abi, const StoredShader& shader) {
 	return WriteWhole(ShaderPath(key, abi), bytes.data(), bytes.size(), false);
 }
 
+uint64_t CodegenAbi(uint64_t abi, uint64_t codegen) {
+	if (codegen == 0) return abi;
+	const uint64_t words[2] = {abi, codegen};
+	const auto     mixed    = static_cast<uint64_t>(XXH3_64bits(words, sizeof(words)));
+	return mixed != abi ? mixed : mixed ^ 1u; // (never the old key)
+}
+
+std::optional<CodegenFind> FindForCodegen(const Store& store, uint64_t key, uint64_t abi, uint64_t codegen, uint64_t spirv) {
+	const auto fits = [&](const std::optional<StoredShader>& found) { return found.has_value() && (spirv == 0 || found->spirv == spirv); };
+	if (codegen == 0) {
+		auto found = store.Find(key, abi);
+		if (!fits(found)) return std::nullopt;
+		return CodegenFind {std::move(*found), false};
+	}
+	if (auto found = store.Find(key, CodegenAbi(abi, codegen)); fits(found)) {
+		return CodegenFind {std::move(*found), false};
+	}
+	if (spirv == 0) return std::nullopt; // an old entry may hold another code generator's text
+	auto found = store.Find(key, abi);
+	if (!fits(found)) return std::nullopt;
+	return CodegenFind {std::move(*found), true};
+}
+
+uint64_t StoreBaseCodegen(const std::filesystem::path& store_dir, uint64_t current, std::optional<uint64_t> programs) {
+	const auto path = store_dir / "codegen.base";
+	{
+		std::ifstream in(path);
+		std::string   text;
+		if (in >> text && text.size() == 16 && text.find_first_not_of("0123456789abcdef") == std::string::npos) {
+			return std::stoull(text, nullptr, 16);
+		}
+	}
+	const uint64_t base = programs.value_or(current);
+	std::error_code error;
+	std::filesystem::create_directories(store_dir, error);
+	const auto text = Hex64(base) + "\n";
+	(void)WriteWhole(path, text.data(), text.size(), false);
+	return base;
+}
+
+std::optional<uint64_t> ProgramsFileIdentity(const std::filesystem::path& programs_bin) {
+	std::ifstream in(programs_bin, std::ios::binary);
+	char          head[24] = {};
+	if (!in.read(head, sizeof(head)) || std::memcmp(head, "KYPROGC1", 8) != 0) return std::nullopt;
+	uint64_t size = 0;
+	std::memcpy(&size, head + 16, 8);
+	if (size == 0 || size > (1u << 20u)) return std::nullopt;
+	std::vector<char> identity(static_cast<size_t>(size));
+	if (!in.read(identity.data(), static_cast<std::streamsize>(size))) return std::nullopt;
+	return static_cast<uint64_t>(XXH3_64bits(identity.data(), identity.size()));
+}
+
 std::optional<std::string> Store::Text(const TextHash& hash) const {
 	std::vector<uint8_t> bytes;
 	if (m_dir.empty() || hash.Empty() || !ReadWhole(TextPath(hash), bytes) || bytes.empty()) {
@@ -805,6 +861,27 @@ bool Store::PutText(const TextHash& hash, std::string_view text) {
 	return WriteWhole(TextPath(hash), text.data(), text.size(), false);
 }
 
+StoreCounts Store::Count() const {
+	StoreCounts counts;
+	if (m_dir.empty()) {
+		return counts;
+	}
+	const auto files = [&](const char* sub, const char* ending) {
+		uint64_t        n = 0;
+		std::error_code error;
+		for (auto it = std::filesystem::directory_iterator(m_dir / sub, error); !error && it != std::filesystem::directory_iterator();
+		     it.increment(error)) {
+			if (it->path().extension() == ending) {
+				n++;
+			}
+		}
+		return n;
+	};
+	counts.texts   = files("text", ".msl");
+	counts.shaders = files("shaders", ".psr");
+	return counts;
+}
+
 std::filesystem::path Store::Metallib(const TextHash& hash, const std::string& compiler) const {
 	if (m_dir.empty()) {
 		return {};
@@ -829,6 +906,66 @@ std::string FormatCounters(const Counters& c) {
 	              c.to_prepare, static_cast<double>(c.prepare_ns) / 1e9, c.preparing ? " (running)" : "", c.reconverted,
 	              c.verified, c.skipped_draws, static_cast<double>(c.wait_ns) / 1e6);
 	return text;
+}
+
+std::string FormatLive(const Counters& before, const Counters& now) {
+	const uint64_t s = now.shaders.live - before.shaders.live, p = now.pipelines.live - before.pipelines.live,
+	               k = now.kernels.live - before.kernels.live, t = now.translations - before.translations;
+	char           text[320];
+	std::snprintf(text, sizeof(text),
+	              "live builds 10s: %" PRIu64 " (shaders %" PRIu64 " pipelines %" PRIu64 " kernels %" PRIu64 " translations %" PRIu64
+	              "), %" PRIu64 " since the start (translations %" PRIu64 ")%s",
+	              s + p + k, s, p, k, t, now.shaders.live + now.pipelines.live + now.kernels.live, now.translations,
+	              now.preparing ? ", the list is still being built" : "");
+	return text;
+}
+
+bool ParseLiveTranslations(const std::string& line, uint64_t& window, uint64_t& session) {
+	const auto at = line.find("live builds 10s: ");
+	if (at == std::string::npos) {
+		return false;
+	}
+	const auto in   = line.find(" translations ", at);
+	const auto then = line.find(" since the start (translations ", at);
+	return in != std::string::npos && then != std::string::npos && in < then &&
+	       std::sscanf(line.c_str() + in, " translations %" SCNu64 ")", &window) == 1 &&
+	       std::sscanf(line.c_str() + then, " since the start (translations %" SCNu64 ")", &session) == 1;
+}
+
+std::string FormatStoreCounts(const StoreCounts& counts) {
+	char text[96];
+	std::snprintf(text, sizeof(text), "store texts=%" PRIu64 " shaders=%" PRIu64, counts.texts, counts.shaders);
+	return text;
+}
+
+bool ParseStoreCounts(const std::string& line, StoreCounts& counts) {
+	StoreCounts read;
+	char        end = 0;
+	if (std::sscanf(line.c_str(), "store texts=%" SCNu64 " shaders=%" SCNu64 "%c", &read.texts, &read.shaders, &end) != 2) {
+		return false;
+	}
+	counts = read;
+	return true;
+}
+
+bool StoreShrank(const std::string& recorded_line, const StoreCounts& now, std::string* why) {
+	StoreCounts then;
+	if (!ParseStoreCounts(recorded_line, then) || (now.texts >= then.texts && now.shaders >= then.shaders)) {
+		return false;
+	}
+	if (why != nullptr) {
+		char text[200];
+		std::snprintf(text, sizeof(text), "the store has %" PRIu64 " texts and %" PRIu64 " shader entries, %" PRIu64 " and %" PRIu64
+		                                  " when the list was built",
+		              now.texts, now.shaders, then.texts, then.shaders);
+		*why = text;
+	}
+	return true;
+}
+
+bool ParseLive(const std::string& line, uint64_t& built) {
+	const auto at = line.find("live builds 10s: ");
+	return at != std::string::npos && std::sscanf(line.c_str() + at, "live builds 10s: %" SCNu64 " (", &built) == 1;
 }
 
 bool ParseCounters(const std::string& line, Counters& c) {

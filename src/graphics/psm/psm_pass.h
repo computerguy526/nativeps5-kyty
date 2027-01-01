@@ -3,6 +3,8 @@
 
 // psm: Metal render passes from PassInfo (psm_target.h): load/store actions, clears, pass merging.
 
+#include "graphics/psm/psm_deadrt.h"
+#include "graphics/psm/psm_dissolve.h"
 #include "graphics/psm/psm_target.h"
 
 #include <array>
@@ -62,10 +64,25 @@ struct ActivePass {
 // attachments of it (same texture, level, layer; the rest of the attachments stay bound with write
 // mask 0), otherwise a new pass. The reference is valid until the next call.
 const ActivePass& BeginOrContinue(const PassInfo& pass);
+// A matched first draw may request fragment timestamps. Hold only its final Metal draw
+// until a continuation (issue in full) or EndPass (one draw confirmed).
+const ActivePass& BeginOrContinue(const PassInfo& pass, double dissolve_ms);
+[[nodiscard]] bool TimingDissolve();
+#ifdef __OBJC__
+using DissolveIssue = void (*)(id<MTLRenderCommandEncoder>, const Dissolve::Decision&, uint32_t instances, bool rebind);
+[[nodiscard]] uint32_t DissolveDivisor();
+void HoldDissolve(uint32_t instances, DissolveIssue issue, MTLScissorRect scissor);
+#endif
 // The same in a pass of its own, with the draw's own targets only: the pipeline for the larger set is not
 // built yet, the one for this set is.
 const ActivePass& BeginApart(const PassInfo& pass);
 
+#ifdef __OBJC__
+// NPS5_PSM_FEEDBACK_EARLY_VERIFY (psm_fe2verify.mm): the colour attachments of the open pass (nil: none in that slot), their
+// level and first layer.
+void OpenColorTargets(__strong id<MTLTexture> (&textures)[MaxColorTargets], uint32_t (&mips)[MaxColorTargets],
+                      uint32_t (&layers)[MaxColorTargets]);
+#endif
 // Ends the open pass, if any. psm_device calls it before any other encoder and before a commit.
 void EndPass(EndReason reason);
 // Why the pass that ends next will end (psmsync: Barrier before asking for another encoder).
@@ -102,13 +119,22 @@ struct PassCounters {
 // The pass log (NPS5_PSM_PASSLOG) also names what comes between passes.
 void NotePassLog(const char* what);
 #ifdef __OBJC__
-// Something outside the passes reads the texture (NPS5_PSM_STORE_STATS).
+// Something outside the passes reads the texture (NPS5_PSM_STORE_STATS, NPS5_PSM_DEADRT).
 void NoteTextureUsed(id<MTLTexture> texture);
+// NPS5_PSM_DEADRT (psm_deadrt.h): psmtex reads a target's texture (a copy, a resolve, a bind, a present) / frees it
+// or gives up its contents. Nothing when the census is off.
+void NoteTargetRead(id<MTLTexture> texture);
+void NoteTargetDropped(id<MTLTexture> texture);
 #endif
+// Tests: NPS5_PSM_DEADRT as 0 (off), 1 (census) or 2 (census + NPS5_PSM_DEADRT_ACT); clears the census. -1: the words.
+void SetDeadRtForTest(int mode) noexcept;
+[[nodiscard]] DeadRt::Counts GetDeadRtCounts();
 [[nodiscard]] PassCounters GetPassCounters();
 // "passes 70 (targets 40 clear 5 compute 20 ...) draws/pass 3.4 load_mib=120 store_mib=180" of the
 // difference to the previous call divided by `frames`. NUL-terminated; returns the length.
 int FormatPassStats(char* out, int size, uint32_t frames);
+// Tests: NPS5_PSM_CLEAR_OWN on or off (psm_pass.mm ClearOwnTexture).
+void SetClearOwnForTest(bool on) noexcept;
 
 // Encoders come from psm_device (BeginRenderPass/EndRenderPass). Contract: before psm_device itself
 // ends the render encoder (another encoder kind, a commit) it calls EndPass(reason) here, which

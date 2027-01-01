@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <utility>
+#include <span>
 #include <vector>
 
 #ifdef __OBJC__
@@ -72,6 +73,8 @@ struct DispatchBind {
 	bool     fill = false;    // every dword it writes is fill_word
 	uint32_t fill_word  = 0;
 	uint32_t lds_dwords = 0;  // ShaderComputeInputInfo::lds_size_dwords (LDS in a device buffer)
+	// KYTY_CALL_TARGET_SLOTS: the expansion's call-target dwords (BindingLayout::call_target_dword).
+	std::span<const uint32_t> call_targets;
 };
 
 // Resolves every binding of the stage and fills its argument block. False: the stage cannot run
@@ -88,8 +91,21 @@ struct BindStats {
 	uint64_t narrowed = 0, whole_writes = 0, whole_write_bytes = 0;
 	// NPS5_PSM_BIND_MEMO: stages with images asked / bound as before / (mode 2) bound otherwise.
 	uint64_t memo_asked = 0, memo_hits = 0, memo_wrong = 0;
+	// NPS5_PSM_BIND_PLAN (psm_bindplan.h), draw stages with images: asked, key found, plan held,
+	// (=2) compared / differed with the registry unmoved (wrong) / moved meanwhile (raced), recorded,
+	// not recorded (an image not plannable / the registry moved while resolving), counting stages
+	// asked; ns: images + samplers resolved the ordinary way, the plan's own lookup, and (=2) the
+	// ordinary image ns of the stages a plan held for; BIND_MEMO's stamp rule would have held.
+	uint64_t plan_asked = 0, plan_found = 0, plan_held = 0, plan_compared = 0, plan_wrong = 0,
+	         plan_raced = 0, plan_recorded = 0, plan_unstable = 0, plan_moved = 0, plan_counting = 0,
+	         plan_memo_rule = 0;
+	uint64_t plan_image_ns = 0, plan_cost_ns = 0, plan_held_image_ns = 0;
+	// Bindless stages and their BindlessTable::Prepare time (part of resolve_ns).
+	uint64_t bindless_stages = 0, bindless_ns = 0;
 };
 [[nodiscard]] BindStats GetBindStats() noexcept;
+// The "bind plan" line (NPS5_PSM_BIND_PLAN != 0) since the last call; 0: nothing to print.
+int FormatBindPlanStats(char* out, int size, uint32_t frames);
 // NPS5_PSM_BINDLESS=1: shaders may sample bindless images (off by default; read once).
 [[nodiscard]] bool BindlessEnabled() noexcept;
 

@@ -22,7 +22,8 @@
 //
 // Header-only; Kyty (nps5): ported from AnyPS5 nps5-qos b4708323ff/b17c2255e0. Groups here: COMMIT
 // = the command-processor thread (RaiseCurrentThreadPriority), QWORKER = draw-prep workers, PRESENT
-// = the queue-submission thread; frames are counted at the guest flip (HangTrace::RecordFlip).
+// = the queue-submission thread, PSM = psm's draw-stage / completion threads (only with NPS5_PSM_QOS_RT=1,
+// psm_qos.h); frames are counted at the guest flip (HangTrace::RecordFlip).
 // Default off, no effect unless NPS5_QOS_GPU is set.
 
 #include <atomic>
@@ -47,7 +48,7 @@
 
 namespace ThreadQos {
 
-enum class Group { Commit, Qworker, Present, Pacer };
+enum class Group { Commit, Qworker, Present, Pacer, Psm };
 
 inline const char* GroupName(Group group) {
 	switch (group) {
@@ -55,6 +56,7 @@ inline const char* GroupName(Group group) {
 		case Group::Qworker: return "QWORKER";
 		case Group::Present: return "PRESENT";
 		case Group::Pacer: return "PACER";
+		case Group::Psm: return "PSM";
 	}
 	return "?";
 }

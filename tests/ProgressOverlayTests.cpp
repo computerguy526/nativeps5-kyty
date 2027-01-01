@@ -22,7 +22,8 @@ int main() {
 	CHECK(Wanted({.replay_done = 1, .replay_total = 5}, false) == Mode::Card);
 	CHECK(Wanted({.live = 1}, false) == Mode::Card);
 	CHECK(Wanted({.replay_done = 5, .replay_total = 5}, false) == Mode::Card);
-	CHECK(Wanted({.replay_done = 1, .replay_total = 5}, true) == Mode::Hidden); // replay in play: no badge
+	CHECK(Wanted({.replay_done = 1, .replay_total = 5}, true) == Mode::Badge); // a replay in play: the small box (v2.0)
+	CHECK(Wanted({.replay_done = 5, .replay_total = 5}, true) == Mode::Hidden);
 	CHECK(Wanted({.live = 1}, true) == Mode::Badge);
 	CHECK(Wanted({.waiting = 1}, true) == Mode::Badge);
 
@@ -45,7 +46,24 @@ int main() {
 			prev = v.bar;
 		}
 		CHECK(monotone && v.bar > 0.49f && v.bar <= 0.5f);
-		CHECK(v.eta_seconds > 1.5 && v.eta_seconds < 2.5); // 50 of 100 done after ~2.25 s: about 2.25 s left
+		CHECK(!v.left_known && v.eta_seconds < 0); // no time in the first seconds of the work
+		{
+			// A steady rate of 10 builds a second over 1000: the words come after the quiet seconds, and say minutes.
+			Machine r;
+			Snapshot q {.replay_done = 0, .replay_total = 1000};
+			bool early = false, late = false;
+			for (uint64_t t = 0; t <= 12000; t += 100) {
+				q.replay_done = t / 100;
+				v = r.Step(t, q, false);
+				early = early || (t < 5000 && v.left_known);
+				late  = v.left_known && v.left_q >= 60 && v.left_q <= 120;
+			}
+			CHECK(!early && late);
+			// In play the same work is the corner box, with the time.
+			q.replay_done = 200;
+			v = r.Step(12100, q, true);
+			CHECK(v.mode == Mode::Badge || v.alpha >= 0.0f);
+		}
 		// Spinner: 0..1, one turn per kSpinnerMs.
 		CHECK(m.Step(900, s, false).spinner == 0.0f);
 		CHECK(m.Step(1350, s, false).spinner == 0.5f);
@@ -64,8 +82,81 @@ int main() {
 		for (uint64_t t = 0; t <= 400; t += 50) (void)g.Step(t, on, false);
 		auto gv = g.Step(450, on, true);
 		CHECK(gv.mode == Mode::Card && gv.alpha < 1.0f); // fading already
-		for (uint64_t t = 500; t <= 900; t += 50) gv = g.Step(t, on, true);
+		for (uint64_t t = 500; t <= 900; t += 50) gv = g.Step(t, off, true); // (the replay is over: no box)
 		CHECK(gv.mode == Mode::Hidden);
+	}
+
+	// one dialog: phases of a replay in play (the count of one phase ends, the next starts a moment later) keep one box
+	{
+		Machine m;
+		Snapshot phase {.replay_done = 3, .replay_total = 10}, gap {};
+		uint64_t t = 0;
+		bool shown_once = false, vanished = false;
+		for (int round = 0; round < 3; round++) {
+			for (int i = 0; i < 20; i++, t += 100) {
+				const auto v = m.Step(t, phase, true);
+				shown_once = shown_once || v.mode == Mode::Badge;
+			}
+			for (int i = 0; i < 6; i++, t += 100) { // 0.6 s between two phases
+				const auto v = m.Step(t, gap, true);
+				vanished = vanished || (shown_once && v.mode != Mode::Badge);
+			}
+		}
+		CHECK(shown_once && !vanished);
+	}
+
+	// v2.0: with a launch hold the card stays through the game's first frames, through a gap between phases, until the list is done
+	{
+		Machine m;
+		Snapshot run {.replay_done = 3, .replay_total = 10, .hold_session = true}, gap {.hold_session = true};
+		Snapshot plain {.replay_done = 3, .replay_total = 10}; // no hold: v1.5's rule (the card ends at the first game frame)
+		uint64_t t = 0;
+		bool closed = false;
+		for (int i = 0; i < 40; i++, t += 100) {
+			const auto v = m.Step(t, run, true); // the game has shown frames
+			closed = closed || (i > 2 && v.mode != Mode::Card); // (the first 150 ms are the fade-in)
+		}
+		for (int i = 0; i < 10; i++, t += 100) {
+			closed = closed || m.Step(t, gap, true).mode != Mode::Card; // a gap of 1 s between two phases
+		}
+		CHECK(!closed);
+		for (int i = 0; i < 40; i++, t += 100) {
+			(void)m.Step(t, gap, true); // the list is done
+		}
+		CHECK(!m.Visible());
+		Machine n;
+		for (uint64_t u = 0; u < 3000; u += 100) {
+			(void)n.Step(u, plain, true);
+		}
+		CHECK(n.Step(3000, plain, true).mode != Mode::Card);
+	}
+
+	// the card says "estimating..." after a few seconds without a known rate (a replay too slow or too new to measure), never blank
+	{
+		Machine m;
+		Snapshot stuck {.replay_done = 5, .replay_total = 1000};
+		bool early = false, late = false;
+		for (uint64_t t = 0; t <= 8000; t += 100) {
+			const auto v = m.Step(t, stuck, false);
+			early = early || (t < 2900 && v.left_estimating);
+			late  = t > 4000 && v.left_estimating && !v.left_known;
+		}
+		CHECK(!early && late);
+	}
+
+	// v2.0: a long rest (the estimate says minutes) is handed to the box once, after the game has a picture
+	{
+		Machine m;
+		Snapshot run {.replay_done = 3, .replay_total = 100000, .hold_session = true};
+		uint64_t t = 0;
+		bool card_first = false, box_later = false;
+		for (int i = 0; i < 400; i++, t += 100) { // 40 s of a slow rate: 100000 builds at 5 a second is hours
+			run.replay_done = 3 + static_cast<uint64_t>(i) * 1;
+			const auto v = m.Step(t, run, true);
+			card_first = card_first || (i > 3 && i < 30 && v.mode == Mode::Card);
+			box_later  = box_later || (i > 380 && v.mode == Mode::Badge);
+		}
+		CHECK(card_first && box_later);
 	}
 
 	// Badge: delay, hold, fade-out; short compiles never show it.

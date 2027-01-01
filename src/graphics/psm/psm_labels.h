@@ -26,6 +26,14 @@
 //   6. otherwise                                   -> Timeline
 // Mode::Split is the rule before this file: 1, 2, 3, then (reset_now only) 5, then 6.
 //
+// NPS5_PSM_LABEL_WAITED=1 (SetWaitedOnly, default off): rules 4 and 5 hold only for a word that a wait of the stream has
+// named (OnWait: WAIT_REG_MEM). A label-sized write of 0 is not always a label's reset: a title resets a counter of
+// GPU-written data that way (a 4-byte fill at the head of a list that its kernels fill through pointers, which rule 2
+// does not see as GPU-written, and whose bytes rule 4 takes for the game's CPU). Written at record time, that 0 lands
+// in the middle of the frame the GPU is still running: its kernels count on from 0 into a list the draws of that frame
+// read, or the next frame's count starts from what the frame before left: draws read offsets that nothing wrote, a GPU
+// address fault. Nobody waits on such a word; a gate or a label is waited on before the stream resets it.
+//
 // The table of words is bounded (SetLimit, default 262,144 words): a title that takes a fresh
 // label word for every sync point (160 resets and about 1,000 end-of-pipe packets a frame, from
 // command-buffer memory) would otherwise add words for the whole session. Over the limit, the
@@ -60,6 +68,9 @@ inline const char* FrontEndWord(Mode mode) {
 	return mode == Mode::Completion ? "completion" : "split";
 }
 
+// The front end's WAIT_REG_MEM names a word (the policy of the running renderer: psm_seam_sync.mm). Any thread.
+void NoteWait(uint64_t address) noexcept;
+
 enum class Action : uint8_t { CpuNow, Timeline, BehindLabel };
 enum class Writer : uint8_t { Unknown, Stream, Cpu };
 
@@ -71,6 +82,7 @@ struct Stats {
 	uint64_t cpu_words     = 0; // words found to be written by the game's CPU too
 	uint64_t late_risk     = 0; // split only: a timeline write over a word the CPU also writes
 	uint64_t forgotten     = 0; // words dropped by the bound
+	uint64_t unwaited      = 0; // waited-only: writes kept on the timeline because no wait had named the word
 };
 
 class Policy {
@@ -84,6 +96,17 @@ public:
 		m_reset_now = reset_now;
 	}
 	[[nodiscard]] Mode GetMode() const { return m_mode; }
+	// NPS5_PSM_LABEL_WAITED: record-time writes only for words a wait has named (see the top of the file).
+	void SetWaitedOnly(bool on) {
+		std::lock_guard lock(m_mutex);
+		m_waited_only = on;
+	}
+	[[nodiscard]] bool WaitedOnly() const { return m_waited_only; }
+	// A wait of the stream (WAIT_REG_MEM) reads the word: somebody waits for its values.
+	void OnWait(uint64_t address) {
+		std::lock_guard lock(m_mutex);
+		Touch(address).waited = true;
+	}
 	// At most this many words are remembered (at least 2).
 	void SetLimit(size_t words) {
 		std::lock_guard lock(m_mutex);
@@ -141,6 +164,10 @@ public:
 		} else if (value == 0 && (m_mode == Mode::Auto || m_reset_now)) {
 			action = Action::CpuNow;
 		}
+		if (action == Action::CpuNow && m_waited_only && !word.waited) {
+			action = Action::Timeline; // not a label anybody waits on: in the stream's order, behind the GPU work before it
+			m_stats.unwaited++;
+		}
 		switch (action) {
 			case Action::CpuNow: (value == 0 ? m_stats.cpu_now_reset : m_stats.cpu_now_class)++; break;
 			case Action::BehindLabel: m_stats.behind++; break;
@@ -174,6 +201,7 @@ private:
 		uint8_t                 count       = 0;
 		bool                    varying     = false; // more than 4 values: not told apart any more
 		bool                    end_of_pipe = false;
+		bool                    waited      = false; // OnWait
 		Writer                  writer      = Writer::Unknown;
 		uint64_t                seen        = 0; // m_clock of the last packet on it
 	};
@@ -220,6 +248,7 @@ private:
 	std::mutex                         m_mutex;
 	Mode                               m_mode;
 	bool                               m_reset_now;
+	bool                               m_waited_only = false;
 	std::unordered_map<uint64_t, Word> m_words;
 	Stats                              m_stats;
 	size_t                             m_limit = size_t {1} << 18u;

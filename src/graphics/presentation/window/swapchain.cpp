@@ -20,6 +20,7 @@
 #include "gpu_blit_shaders/gpu_fg_clamp_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_downscale_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+#include "graphics/dump_io.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -671,15 +672,13 @@ public:
 			sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
 			pixels[i + 3] = 0xff;
 		}
-		if (auto* file = std::fopen(DumpPath(name).c_str(), "wb"); file != nullptr) {
-			std::fwrite(header, 1, sizeof(header), file);
-			std::fwrite(pixels.data(), 1, bytes, file);
-			std::fclose(file);
-		}
+		const bool saved = Libs::Graphics::DumpIo::WriteFile(DumpPath(name), {{header, sizeof(header)}, {pixels.data(), bytes}});
 		ScanGuest(name);
-		std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.1f\n", name,
-		             static_cast<unsigned long long>(m_presents), m_extent.width, m_extent.height,
-		             static_cast<double>(sum) / (static_cast<double>(bytes) * 0.75));
+		if (saved) { // no success line for a file that was not written (DumpIo has said why)
+			std::fprintf(stderr, "[kyty-dump] %s: present %llu, %ux%u, mean %.1f\n", name,
+			             static_cast<unsigned long long>(m_presents), m_extent.width, m_extent.height,
+			             static_cast<double>(sum) / (static_cast<double>(bytes) * 0.75));
+		}
 	}
 
 	// KYTY_DUMP_GUEST_RANGE=<hex address>:<hex size> (diagnostic): with each dump, the guest bytes
@@ -1275,7 +1274,7 @@ private:
 				alpha += pixels[i + 3];
 				pixels[i + 3] = 0xff;
 			}
-			if (auto* file = std::fopen(DumpPath(entry.name).c_str(), "wb"); file != nullptr) {
+			if (auto* file = Libs::Graphics::DumpIo::Open(DumpPath(entry.name), "wb"); file != nullptr) {
 				std::fwrite(header, 1, sizeof(header), file);
 				std::fwrite(pixels.data(), 1, bytes, file);
 				std::fclose(file);
@@ -1340,14 +1339,14 @@ private:
 			groups++;
 		}
 		if (auto* file =
-		        std::fopen(DumpPath((std::string(entry.name) + ".bin").c_str()).c_str(), "wb");
+		        Libs::Graphics::DumpIo::Open(DumpPath((std::string(entry.name) + ".bin").c_str()), "wb");
 		    file != nullptr) {
 			std::fwrite(src, 1, entry.bc_bytes, file);
 			std::fclose(file);
 		}
 		if (dxgi != 0) {
 			if (auto* file =
-			        std::fopen(DumpPath((std::string(entry.name) + ".dds").c_str()).c_str(), "wb");
+			        Libs::Graphics::DumpIo::Open(DumpPath((std::string(entry.name) + ".dds").c_str()), "wb");
 			    file != nullptr) {
 				uint32_t h[37] {};  // magic, 124-byte header (31 dwords), DX10 header (5 dwords)
 				h[0] = 0x20534444u; // "DDS "
@@ -1371,7 +1370,7 @@ private:
 			}
 		}
 		if (auto* file =
-		        std::fopen(DumpPath((std::string(entry.name) + ".json").c_str()).c_str(), "wb");
+		        Libs::Graphics::DumpIo::Open(DumpPath((std::string(entry.name) + ".json").c_str()), "wb");
 		    file != nullptr) {
 			std::fprintf(file,
 			             "{\"address\": \"0x%llx\", \"format\": \"%s\", \"guest_format\": %u, "
@@ -1456,7 +1455,7 @@ private:
 			out[i * 4 + 2] = g;
 			out[i * 4 + 3] = 0xff;
 		}
-		if (auto* file = std::fopen(DumpPath(entry.name).c_str(), "wb"); file != nullptr) {
+		if (auto* file = Libs::Graphics::DumpIo::Open(DumpPath(entry.name), "wb"); file != nullptr) {
 			std::fwrite(header, 1, sizeof(header), file);
 			std::fwrite(out.data(), 1, bytes, file);
 			std::fclose(file);
@@ -1529,7 +1528,7 @@ private:
 		put(34, bytes);
 		put(38, 2835u);
 		put(42, 2835u);
-		if (auto* file = std::fopen(DumpPath(entry.name).c_str(), "wb"); file != nullptr) {
+		if (auto* file = Libs::Graphics::DumpIo::Open(DumpPath(entry.name), "wb"); file != nullptr) {
 			std::fwrite(header, 1, sizeof(header), file);
 			std::fwrite(out.data(), 1, bytes, file);
 			std::fclose(file);

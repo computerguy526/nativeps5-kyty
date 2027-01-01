@@ -46,6 +46,12 @@ struct ShaderCallSite {
 	// KYTY_CALL_LEARN (ShaderCalls.h): a target outside `addresses` is reported (MissReport) before
 	// its call takes the skip path, so a later expansion can place it.
 	bool report_misses = false;
+	// KYTY_CALL_TARGET_SLOTS (ShaderCalls.h): the targets are compared against per-dispatch
+	// shader-data slots (TargetSlotCompare, one 64-bit slot per distinct target) instead of their
+	// guest addresses as literals, in an order set by the callee code (not by the addresses), so an
+	// expansion whose callees moved reads the same words. ShaderCallExpansion::slot_targets names
+	// the address each slot holds for this dispatch.
+	bool target_slots = false;
 
 	bool operator==(const ShaderCallSite&) const = default;
 };
@@ -66,6 +72,9 @@ struct ShaderCallExpansion {
 	uint32_t                                                inlined = 0; // callee bodies placed
 	// Why targets were left out (unreadable, not a placeable function): their calls are skipped.
 	std::vector<std::string> dropped;
+	// ShaderCallSite::target_slots: the target address of each slot, in slot order (slot k is
+	// shader-data dwords 2k (low) and 2k+1 (high) of the program's call-target block).
+	std::vector<uint64_t> slot_targets;
 };
 
 // Expands every call of `code` (at guest address `base`). `sites` must name each call instruction

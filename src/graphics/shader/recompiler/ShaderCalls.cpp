@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <magic_enum.hpp>
 #include <set>
+#include <tuple>
 #include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -76,6 +78,14 @@ void Dump(std::string_view name, std::span<const uint32_t> code) {
 bool StickyExpansionsDefault() {
 	const char* value = std::getenv("KYTY_SHADER_CALLS_STICKY");
 	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+uint32_t CallTargetSlotCap() {
+	const char* value = std::getenv("KYTY_CALL_TARGET_SLOTS_MAX");
+	const auto  topk  = MaxTargetsPerTable();
+	const auto  cap   = value != nullptr ? std::strtoul(value, nullptr, 0)
+	                                     : static_cast<unsigned long>(topk != 0 ? topk : 4);
+	return static_cast<uint32_t>(std::clamp<unsigned long>(cap, 1ul, MaxCallSiteTargets));
 }
 
 bool EvaluateCallTable(const CallTable& table, std::span<const uint32_t> user_data,
@@ -192,6 +202,93 @@ void ShaderCallExpander::DropTarget(uint64_t address, std::string_view why) {
 	                                      address & AddressMask, why));
 }
 
+void ShaderCallExpander::SetSlotMemory(const std::string& path) {
+	std::scoped_lock lock(m_mutex);
+	if (m_slot_memory_read || path.empty()) return;
+	m_slot_memory_read = true;
+	m_slot_memory_path = path;
+	std::ifstream file(path);
+	std::string   line;
+	size_t        count = 0;
+	while (std::getline(file, line)) {
+		char*      end     = nullptr;
+		const auto hash    = std::strtoull(line.c_str(), &end, 16);
+		const auto pc      = static_cast<uint32_t>(std::strtoul(end, &end, 16));
+		const auto content = std::strtoull(end, nullptr, 16);
+		if (hash == 0 || content == 0) continue;
+		auto& list = m_slot_memory[{hash, pc}];
+		if (std::ranges::find(list, content) == list.end()) {
+			list.push_back(content);
+			count++;
+		}
+	}
+	if (count != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "KYTY_CALL_TARGET_SLOTS: {} remembered target(s) from {}.\n", count, path));
+	}
+}
+
+// target_slots: a callee's identity, wherever it is: a digest of its first words (0: unreadable).
+uint64_t ShaderCallExpander::CalleeContent(uint64_t address, const Decoder::ShaderCodeReader& read) {
+	std::array<uint32_t, 64> words {};
+	if (!read(address & AddressMask, words)) return 0;
+	return XXH3_64bits(words.data(), sizeof(words)) | 1u;
+}
+
+void ShaderCallExpander::PlaceSlotTargets(Call& call, std::span<const uint64_t> named,
+                                          const std::map<uint64_t, uint32_t>& records,
+                                          const CompileOptions&            options,
+                                          const Decoder::ShaderCodeReader& read) {
+	std::vector<uint64_t> fresh;
+	for (const auto address: named) {
+		if (!call.seen.contains(address) && !call.skipped.contains(address)) fresh.push_back(address);
+	}
+	if (fresh.empty()) return;
+	std::map<uint64_t, uint64_t> content;
+	for (const auto address: fresh) content[address] = CalleeContent(address, read);
+	auto&      remembered = m_slot_memory[{options.shader_hash, call.trace.pc}];
+	const auto known_at   = [&](uint64_t address) {
+		const auto c     = content[address];
+		const auto found = std::ranges::find(remembered, c);
+		return found != remembered.end() && c != 0 ? static_cast<uint64_t>(found - remembered.begin())
+		                                           : UINT64_MAX;
+	};
+	const auto rank = [&](uint64_t address) {
+		const auto found = records.find(address);
+		const auto used  = found != records.end() ? found->second : 0u;
+		return std::tuple {known_at(address), UINT32_MAX - used, content[address], address};
+	};
+	std::ranges::sort(fresh, {}, rank);
+	std::vector<uint64_t> added;
+	for (const auto address: fresh) {
+		// A remembered content is placed even past the cap (an earlier session placed it).
+		const bool known = known_at(address) != UINT64_MAX;
+		if (call.seen.size() < slot_cap || known) {
+			call.seen.insert(address);
+			added.push_back(address);
+		} else {
+			call.skipped.insert(address);
+		}
+	}
+	std::string appended;
+	for (const auto address: added) {
+		const auto c = content[address];
+		if (c == 0 || std::ranges::find(remembered, c) != remembered.end()) continue;
+		remembered.push_back(c);
+		appended += fmt::format("{:016x} {:x} {:016x}\n", options.shader_hash, call.trace.pc, c);
+	}
+	if (!appended.empty() && !m_slot_memory_path.empty()) {
+		std::ofstream(m_slot_memory_path, std::ios::app) << appended;
+	}
+	if (const auto skipped_now = fresh.size() - added.size(); skipped_now != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "KYTY_CALL_TARGET_SLOTS: {} shader 0x{:016x} pc 0x{:x}: {} more table target(s) not "
+		    "placed ({} placed, cap {}): their calls take the skip path.\n",
+		    StageLabel(options.stage), options.shader_hash, call.trace.pc, skipped_now,
+		    call.seen.size(), slot_cap));
+	}
+}
+
 bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> code, uint64_t base,
                                  const CompileOptions&            options,
                                  const Decoder::ShaderCodeReader& read) {
@@ -209,6 +306,7 @@ bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> cod
 	size_t                               targets = 0;
 	uint64_t                             key     = 0x5bd1e995u;
 	for (auto& call: program.calls) {
+		const std::map<uint64_t, uint32_t>* site_records = nullptr;
 		auto& site =
 		    sites.emplace_back(Decoder::ShaderCallSite {.pc         = call.trace.pc,
 		                                                .source_reg = call.trace.source_reg,
@@ -248,8 +346,20 @@ bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> cod
 								found.clear();
 							}
 							state->second.targets.assign(found.begin(), found.end());
+							state->second.records.clear();
+							if (target_slots) {
+								const uint64_t bytes = m_table_words.size() * sizeof(uint32_t);
+								for (uint64_t offset = view.target_offset; offset + 8u <= bytes;
+								     offset += view.record_bytes) {
+									const auto value =
+									    static_cast<uint64_t>(m_table_words[offset / 4u]) |
+									    (static_cast<uint64_t>(m_table_words[offset / 4u + 1u])
+									     << 32u);
+									if ((value & AddressMask) != 0) state->second.records[value]++;
+								}
+							}
 							if (const auto cap = MaxTargetsPerTable();
-							    cap != 0 && state->second.targets.size() > cap) {
+							    !target_slots && cap != 0 && state->second.targets.size() > cap) {
 								// KYTY_SHADER_CALLS_TOPK: the targets most
 								// records name; the others take the skip path.
 								std::map<uint64_t, uint32_t> records;
@@ -276,7 +386,15 @@ bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> cod
 					}
 				}
 				site.addresses = state->second.targets;
+				site_records   = &state->second.records;
 			}
+		}
+		if (target_slots) {
+			site.target_slots = true;
+			static const std::map<uint64_t, uint32_t> no_records;
+			PlaceSlotTargets(call, site.addresses, site_records != nullptr ? *site_records : no_records,
+			                 options, read);
+			site.addresses.assign(call.seen.begin(), call.seen.end());
 		}
 		std::erase_if(site.addresses,
 		              [&](uint64_t address) { return m_dropped.contains(address & AddressMask); });
@@ -309,7 +427,8 @@ bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> cod
 	const bool full = MaxTargetsPerTable() != 0 && std::ranges::all_of(sites, [](const auto& site) {
 		                  return site.addresses.size() >= std::min<size_t>(MaxTargetsPerTable(), 2);
 	                  });
-	if (program.pinned == 0 && full && sticky && program.expansions.contains(key)) {
+	if (program.pinned == 0 && full && sticky && !target_slots &&
+	    program.expansions.contains(key)) {
 		program.pinned = key;
 	}
 	// An expansion for these targets, while the callee code it placed reads the same.
@@ -364,6 +483,19 @@ bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> cod
 	    .code   = std::make_shared<const std::vector<uint32_t>>(std::move(expansion.code)),
 	    .digest = digest,
 	    .bodies = std::make_shared<const std::vector<Decoder::ShaderCallBody>>(expansion.bodies)};
+	if (target_slots) {
+		std::vector<uint32_t> slots;
+		slots.reserve(expansion.slot_targets.size() * 2u);
+		for (const auto address: expansion.slot_targets) {
+			slots.push_back(static_cast<uint32_t>(address));
+			slots.push_back(static_cast<uint32_t>(address >> 32u));
+		}
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "KYTY_CALL_TARGET_SLOTS: {} shader 0x{:016x}: expansion 0x{:016x} compares {} "
+		    "target slot(s), callees ordered by content.\n",
+		    StageLabel(options.stage), options.shader_hash, digest, expansion.slot_targets.size()));
+		result.slots = std::make_shared<const std::vector<uint32_t>>(std::move(slots));
+	}
 	m_retained.push_back(result.code);
 	Dump(fmt::format("calls_{:016x}_{:016x}", options.shader_hash, digest), *result.code);
 	expansion.code.clear();
@@ -375,7 +507,7 @@ bool ShaderCallExpander::Refresh(Program& program, std::span<const uint32_t> cod
 	program.expansions[key] = {
 	    .expanded = result, .expansion = std::move(expansion), .checked_at = now, .used_at = now};
 	program.current = result;
-	if (program.pinned == 0 && full && sticky) {
+	if (program.pinned == 0 && full && sticky && !target_slots) {
 		program.pinned = key;
 	}
 	return true;

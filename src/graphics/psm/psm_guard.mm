@@ -1,5 +1,12 @@
 // psmetal guard (see psm_guard.h). Self-contained: Metal + libc/libc++ only.
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_flightrec.h"
+
+#include "hybrid/exitReason.h"
+#if defined(KEEL_GPU)
+#include "keel/diag.h"
+#include "keel/front_exit.h"
+#endif
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -22,7 +29,36 @@
 namespace Libs::Graphics::Psm::Guard {
 namespace {
 
+namespace Why = Hybrid::ExitReason;
+
 constexpr uint64_t Ms = 1000000ull;
+
+#ifndef NPS5_PSM_GUARD_VERSION_TAG
+#define NPS5_PSM_GUARD_VERSION_TAG "1"
+#endif
+constexpr uint32_t kStrikeThreshold   = 2;
+constexpr size_t   kMaxStrikeSuspects = 64;
+constexpr int64_t  kDefaultDenyTtlS   = 30 * 24 * 3600; // 30 days
+
+enum class BlameMode { Off = 0, Oldest = 1, Strike = 2 };
+
+BlameMode ParseBlameMode() {
+	const char* v = std::getenv("NPS5_PSM_GUARD_BLAME");
+	if (v == nullptr || *v == 0) return BlameMode::Off;
+	if (std::strcmp(v, "oldest") == 0) return BlameMode::Oldest;
+	if (std::strcmp(v, "strike") == 0) return BlameMode::Strike;
+	return BlameMode::Off;
+}
+
+std::string SanitizeTag(const char* raw) {
+	std::string out;
+	if (raw == nullptr) return out;
+	for (const char* p = raw; *p != 0 && out.size() < 64; ++p) {
+		const unsigned char c = static_cast<unsigned char>(*p);
+		if (c > 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+	}
+	return out;
+}
 
 int64_t EnvI(const char* name, int64_t fallback) {
 	const char* v = std::getenv(name);
@@ -47,6 +83,7 @@ struct Flight {
 struct Fault {
 	uint64_t                                 id = 0;
 	bool                                     victim = false; // discarded for another buffer's fault
+	bool                                     oom    = false; // out of memory, once too often
 	int                                      code = 0;
 	std::string                              text, label;
 	std::vector<std::pair<std::string, int>> encoders; // label, MTLCommandEncoderErrorState
@@ -58,6 +95,11 @@ struct State {
 	std::map<uint64_t, Flight> in_flight;   // id -> buffer (ids ascend with commit order)
 	std::vector<uint64_t>      open_shaders; // of the buffer being recorded
 	std::vector<uint64_t>      learned;
+	std::map<uint64_t, uint32_t> strikes;    // shader hash -> timeout strike count (current version)
+	BlameMode                  blame = BlameMode::Off;
+	std::string                version_override;
+	std::string                version_tag = NPS5_PSM_GUARD_VERSION_TAG;
+	int64_t                    deny_ttl_s  = kDefaultDenyTtlS;
 	uint64_t                   next_id          = 1;
 	uint64_t                   last_progress_ns = 0;
 	uint64_t                   last_step_ns     = 0;
@@ -66,7 +108,8 @@ struct State {
 	std::string                dir;
 	id<MTLDevice>              device = nil;
 	uint64_t                   mem_limit = 0;
-	uint64_t stop_ns = 1500 * Ms, exit_ns = 3000 * Ms;
+	uint64_t stop_ns = 1500 * Ms, exit_ns = 3000 * Ms; // StallLimitsOf(family)
+	int      family  = 0;                              // the GPU's (AppleFamily), 0: not known
 	uint64_t work_limit = 4000000000ull;
 	bool     enabled = false, exiting = false; // inert until Init()/ResetForTest()
 	bool     stalled = false;                  // g_stopped is because of a stall: it can end
@@ -85,10 +128,39 @@ std::atomic<bool>     g_on {false}; // State::enabled, without the lock
 std::atomic<bool>     g_leaving {false};
 std::atomic<uint64_t> g_work {0};
 std::atomic<uint64_t> g_clamps {0}, g_splits {0};
+std::atomic<uint64_t> g_longest {0}; // Stats::max_stall_ms, without the lock
 std::atomic<ExitFn>   g_exit {nullptr};
+std::atomic<int64_t>  g_wall_time_override {0};
 Limits                g_limits;
 
-void Leave(int code) {
+int64_t WallTimeS() {
+	const auto ov = g_wall_time_override.load(std::memory_order_relaxed);
+	return ov != 0 ? ov : static_cast<int64_t>(::time(nullptr));
+}
+
+// Ends the process: what happened goes to the file that the launcher reads (hybrid/exitReason.h), as the code says it.
+void Leave(const State& s, Why::Reason reason, const std::string& words) {
+	const auto path = Why::Path([](const char* name) { return std::getenv(name); }, s.dir);
+#if defined(KEEL_GPU)
+	// KEEL_DIAG: 1 = Keel writes the reason file, 2 = Kyty's writer runs and Keel compares its own line (keel/front_exit.h).
+	{
+		const auto plan = Keel::Front::PlanExit(Keel::Diag::Runtime::Mode());
+		const auto line = Why::Line(reason, static_cast<long>(::getpid()), static_cast<long long>(::time(nullptr)), words);
+		bool       done = false;
+		if (plan.keel_says) {
+			done = Keel::Diag::Runtime::SayExit(static_cast<Keel::Diag::ExitReason::Reason>(static_cast<int>(reason)), words, path,
+			                                    plan.pass_kyty_line ? line : std::string());
+		}
+		if (plan.kyty_says_first || (plan.kyty_says_if_keel_failed && !done)) {
+			(void)Why::Write(path, line);
+		}
+	}
+#else
+	(void)Why::Say(reason, words, path);
+#endif
+	const int code = Why::Code(reason);
+	Fr::Guard(Fr::GuardLeave, static_cast<uint64_t>(code));
+	Fr::FatalDump("guard"); // the flight recorder's rings before the process leaves (_exit runs no atexit)
 	if (const auto fn = g_exit.load()) {
 		fn(code);
 		return;
@@ -111,31 +183,46 @@ void WriteAll(int fd, const std::string& text) {
 void AppendInFlight(const State& s, std::string& text, uint64_t now);
 void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>& learn);
 
-// Caller holds the mutex. Appends the shaders of every in-flight buffer to the learned list and
-// writes the report. Returns the number of shaders learned.
-size_t Report(State& s, const char* why, uint64_t stall_ms) {
+// Caller holds the mutex. Appends suspects to the learned list (according to blame mode) and
+// writes the report. Returns what happened in one line (the reason file's).
+std::string Report(State& s, const char* why, uint64_t stall_ms) {
 	std::vector<uint64_t> hashes;
-	for (const auto& [id, flight]: s.in_flight) {
-		// The oldest buffer is the one the GPU is on; the younger ones wait behind it.
-		if (!hashes.empty()) break;
-		hashes = flight.shaders;
+	if (s.blame == BlameMode::Oldest) {
+		// Only the oldest in-flight command buffer (the one that timed out); never fall through to younger ones.
+		if (!s.in_flight.empty()) hashes = s.in_flight.begin()->second.shaders;
+	} else if (s.blame == BlameMode::Strike) {
+		// Deduplicated suspects across in-flight buffers; each gets +1 strike, denied only at >= kStrikeThreshold.
+		for (const auto& [id, flight]: s.in_flight) {
+			for (const auto hash: flight.shaders) {
+				if (std::ranges::find(hashes, hash) == hashes.end()) hashes.push_back(hash);
+			}
+		}
+	} else {
+		for (const auto& [id, flight]: s.in_flight) {
+			// The oldest buffer is the one the GPU is on; the younger ones wait behind it.
+			if (!hashes.empty()) break;
+			hashes = flight.shaders;
+		}
 	}
 	// A stall with ONE shader in flight names the culprit; more than 8 would deny half a frame.
-	const bool learn = !hashes.empty() && hashes.size() <= 8;
-	char       line[256];
-	std::string text;
-	std::snprintf(line, sizeof(line), "[psm] guard: %s; stall %llu ms; in flight %zu; shaders of the oldest %zu%s\n",
-	              why, static_cast<unsigned long long>(stall_ms), s.in_flight.size(), hashes.size(),
-	              learn ? " (denied from the next start)" : "");
+	const size_t max_learn = s.blame == BlameMode::Strike ? kMaxStrikeSuspects : 8;
+	const bool   learn     = !hashes.empty() && hashes.size() <= max_learn;
+	const char*  action    = !learn ? "" : s.blame == BlameMode::Strike ? " (strike recorded)" : " (denied from the next start)";
+	char         line[256];
+	std::string  text;
+	std::snprintf(line, sizeof(line), s.blame == BlameMode::Off ? "[psm] guard: %s; stall %llu ms; in flight %zu; shaders of the oldest %zu%s\n"
+	                                                          : "[psm] guard: %s; stall %llu ms; in flight %zu; shaders %zu%s\n",
+	              why, static_cast<unsigned long long>(stall_ms), s.in_flight.size(), hashes.size(), action);
 	text += line;
 	for (const auto hash: hashes) {
 		std::snprintf(line, sizeof(line), "[psm] guard:   shader %016llx\n", static_cast<unsigned long long>(hash));
 		text += line;
 	}
 	AppendInFlight(s, text, NowNs());
-	const auto before = s.stats.learned;
 	WriteReport(s, text, learn ? hashes : std::vector<uint64_t> {});
-	return static_cast<size_t>(s.stats.learned - before);
+	std::snprintf(line, sizeof(line), "%s; stall %llu ms; in flight %zu", why, static_cast<unsigned long long>(stall_ms),
+	              s.in_flight.size());
+	return line;
 }
 
 const char* EncoderState(int state) {
@@ -171,30 +258,50 @@ void AppendInFlight(const State& s, std::string& text, uint64_t now) {
 
 // To stderr and <dir>/psm_guard.report; `learn` to the learned deny list.
 void WriteReport(State& s, const std::string& text, const std::vector<uint64_t>& learn) {
-	char line[96];
+	char line[192];
 	WriteAll(2, text);
 	if (s.dir.empty()) return;
-	::mkdir(s.dir.c_str(), 0755);
+	(void)Why::MakeDirs(s.dir); // (~/.nps5/psm: ~/.nps5 may not be there either)
 	if (const int fd = ::open((s.dir + "/psm_guard.report").c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
 		std::snprintf(line, sizeof(line), "--- pid %d uptime_ns %llu\n", getpid(), static_cast<unsigned long long>(NowNs()));
 		WriteAll(fd, line + text);
 		::close(fd);
 	}
 	if (learn.empty()) return;
-	if (const int fd = ::open(DenyPath(s).c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
-		std::string list;
-		for (const auto hash: learn) {
-			std::snprintf(line, sizeof(line), "%016llx\n", static_cast<unsigned long long>(hash));
-			list += line;
+	const int64_t exp = s.deny_ttl_s > 0 ? WallTimeS() + s.deny_ttl_s : 0;
+	std::string   list;
+	size_t        denied_now = 0;
+	for (const auto hash: learn) {
+		if (s.blame == BlameMode::Strike) {
+			const uint32_t count = ++s.strikes[hash];
+			std::snprintf(line, sizeof(line), "%016llx s=%u v=%s exp=%lld\n", static_cast<unsigned long long>(hash), count,
+			              s.version_tag.c_str(), static_cast<long long>(exp));
+			if (count >= kStrikeThreshold) {
+				if (std::ranges::find(s.learned, hash) == s.learned.end()) s.learned.push_back(hash);
+				denied_now++;
+			}
+		} else {
+			if (s.blame == BlameMode::Off) {
+				std::snprintf(line, sizeof(line), "%016llx\n", static_cast<unsigned long long>(hash)); // off = today's bare line
+			} else {
+				std::snprintf(line, sizeof(line), "%016llx v=%s exp=%lld\n", static_cast<unsigned long long>(hash),
+				              s.version_tag.c_str(), static_cast<long long>(exp));
+			}
+			if (std::ranges::find(s.learned, hash) == s.learned.end()) s.learned.push_back(hash);
+			denied_now++;
 		}
+		list += line;
+	}
+	if (const int fd = ::open(DenyPath(s).c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644); fd >= 0) {
 		WriteAll(fd, list);
 		::close(fd);
 	}
-	s.stats.learned += learn.size();
+	s.stats.learned += denied_now;
 }
 
 // The lock is held and released. Reports every error seen and everything in flight, learns the shaders of the
-// buffers AT FAULT (never a victim's: it was only in the way), and leaves with 86.
+// buffers AT FAULT (never a victim's: it was only in the way), and leaves: a GPU error, or out of memory when that is
+// all that the buffers at fault say.
 void FinishFaults(State& s, std::unique_lock<std::mutex>& lock, uint64_t now) {
 	s.exiting = true;
 	std::string           text;
@@ -204,6 +311,7 @@ void FinishFaults(State& s, std::unique_lock<std::mutex>& lock, uint64_t now) {
 	std::snprintf(line, sizeof(line), "[psm] guard: GPU error, stopping (no retry); %zu buffer(s) failed; in flight %zu\n",
 	              s.faults.size(), s.in_flight.size());
 	text += line;
+	const Fault* oldest_fault = nullptr;
 	for (const auto& fault: s.faults) {
 		std::snprintf(line, sizeof(line), "[psm] guard:   %s: %s #%llu: %s (code %d)\n", fault.victim ? "victim" : "AT FAULT",
 		              fault.label.c_str(), static_cast<unsigned long long>(fault.id), fault.text.c_str(), fault.code);
@@ -216,24 +324,48 @@ void FinishFaults(State& s, std::unique_lock<std::mutex>& lock, uint64_t now) {
 		AppendShaders(text, fault.shaders);
 		if (!fault.victim) {
 			at_fault++;
-			for (const auto hash: fault.shaders) {
-				if (std::ranges::find(suspects, hash) == suspects.end()) suspects.push_back(hash);
+			if (oldest_fault == nullptr || fault.id < oldest_fault->id) oldest_fault = &fault;
+			if (s.blame != BlameMode::Oldest) {
+				for (const auto hash: fault.shaders) {
+					if (std::ranges::find(suspects, hash) == suspects.end()) suspects.push_back(hash);
+				}
 			}
+		}
+	}
+	if (s.blame == BlameMode::Oldest && oldest_fault != nullptr) {
+		for (const auto hash: oldest_fault->shaders) {
+			if (std::ranges::find(suspects, hash) == suspects.end()) suspects.push_back(hash);
 		}
 	}
 	AppendInFlight(s, text, now);
 	// More than 8 would deny half a frame; none: the buffer at fault held no guest shader (uploads) or never reported.
-	const bool learn = !suspects.empty() && suspects.size() <= 8;
+	const size_t max_learn = s.blame == BlameMode::Strike ? kMaxStrikeSuspects : 8;
+	const bool   learn     = !suspects.empty() && suspects.size() <= max_learn;
 	if (at_fault == 0) {
 		text += "[psm] guard: suspect unknown: only victims reported; nothing is denied (see what was in flight)\n";
 	} else {
+		const char* suffix = !learn ? (suspects.empty() ? " (it held none of the game's)" : " (too many to deny)")
+		                            : (s.blame == BlameMode::Strike ? " (strike recorded)" : " (denied from the next start)");
 		std::snprintf(line, sizeof(line), "[psm] guard: suspected: %zu shader(s) of the buffer(s) at fault%s\n", suspects.size(),
-		              learn ? " (denied from the next start)" : suspects.empty() ? " (it held none of the game's)" : " (too many to deny)");
+		              suffix);
 		text += line;
 	}
 	WriteReport(s, text, learn ? suspects : std::vector<uint64_t> {});
+	const auto is_fault = [](const Fault& f) { return !f.victim; };
+	const auto named    = std::ranges::find_if(s.faults, is_fault);
+	const bool memory   = at_fault != 0 && std::ranges::all_of(s.faults, [](const Fault& f) { return f.victim || f.oom; });
+	std::string words   = "unknown";
+	if (named != s.faults.end() || !s.faults.empty()) {
+		const auto& f = named != s.faults.end() ? *named : s.faults.front();
+		words         = f.text + " (code " + std::to_string(f.code) + "), " + (f.victim ? "a victim of other work, " : "") + f.label;
+		for (const auto& [label, state]: f.encoders) {
+			if (state == 4) {
+				words += ", encoder '" + label + "'";
+			}
+		}
+	}
 	lock.unlock();
-	Leave(86);
+	Leave(s, memory ? Why::Reason::GpuMemory : Why::Reason::GpuError, words);
 }
 
 // A command buffer came back with an error (any handler, once per buffer; the lock is held, and released when the
@@ -244,6 +376,7 @@ int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now
 	if (it != s.in_flight.end() && it->second.verdict != 0) return it->second.verdict; // another handler brought it
 	if (!s.enabled) return 1;
 	s.stats.errors++;
+	Fr::Guard(Fr::GuardError, static_cast<uint64_t>(static_cast<int64_t>(code)), id, oom ? 1u : 0u);
 	int verdict = 3;
 	if (oom) {
 		// Momentary (wired memory short): the buffer's work is lost. 32 a minute as kk-safe.
@@ -263,6 +396,7 @@ int Fail(State& s, std::unique_lock<std::mutex>& lock, uint64_t id, uint64_t now
 	Fault fault;
 	fault.id       = id;
 	fault.victim   = victim;
+	fault.oom      = oom;
 	fault.code     = code;
 	fault.text     = text;
 	fault.encoders = std::move(encoders);
@@ -295,6 +429,7 @@ void Step(uint64_t now) {
 	const auto since = std::max(s.last_progress_ns, s.in_flight.begin()->second.commit_ns);
 	const auto stall = now > since ? now - since : 0;
 	s.stats.max_stall_ms = std::max(s.stats.max_stall_ms, stall / Ms);
+	g_longest.store(s.stats.max_stall_ms, std::memory_order_relaxed);
 	if (stall >= s.stop_ns && !g_stopped.exchange(true)) {
 		s.stalled       = true;
 		s.stats.stopped = true;
@@ -302,13 +437,14 @@ void Step(uint64_t now) {
 		std::snprintf(line, sizeof(line), "[psm] guard: no command buffer completed for %llu ms: submitting stopped\n",
 		              static_cast<unsigned long long>(stall / Ms));
 		WriteAll(2, line);
+		Fr::Guard(Fr::GuardStall, stall / Ms, s.in_flight.begin()->first);
 	}
 	if (stall >= s.exit_ns) {
 		s.exiting = true;
 		g_leaving.store(true);
-		Report(s, "GPU stall, leaving before the system's GPU timeout", stall / Ms);
+		const auto words = Report(s, "GPU stall, leaving before the system's GPU timeout", stall / Ms);
 		lock.unlock();
-		Leave(88);
+		Leave(s, Why::Reason::GpuStall, words);
 	}
 }
 
@@ -323,6 +459,7 @@ void Complete(uint64_t id, uint64_t now) {
 		s.stats.stopped = false;
 		s.stats.recovered++;
 		g_stopped.store(false);
+		Fr::Guard(Fr::GuardRecovered, 0, id);
 		WriteAll(2, "[psm] guard: the GPU goes on: submitting again\n");
 	}
 }
@@ -364,28 +501,72 @@ void Setup(const char* dir_override) {
 	auto& s   = S();
 	s.enabled = EnvI("NPS5_PSM_GUARD", 1) != 0;
 	g_on.store(s.enabled, std::memory_order_relaxed);
-	s.stop_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_STOP_MS", 1500), 200, 4000)) * Ms;
+	const auto limits = StallLimitsOf(s.family);
+	s.stop_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_STOP_MS", limits.stop_ms), 200, 4000)) * Ms;
 	// Never later than 5 s: the system's own timeout must not come first.
-	s.exit_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_EXIT_MS", 3000), 400, 5000)) * Ms;
+	s.exit_ns = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_EXIT_MS", limits.exit_ms), 400, 5000)) * Ms;
 	s.exit_ns = std::max(s.exit_ns, s.stop_ns);
 	s.work_limit = static_cast<uint64_t>(std::max<int64_t>(EnvI("NPS5_PSM_GUARD_WORK", 4000000000ll), 1000000));
 	if (dir_override != nullptr) {
 		s.dir = dir_override;
-	} else if (const char* d = std::getenv("NPS5_PSM_GUARD_DIR"); d != nullptr && *d != 0) {
-		s.dir = d;
-	} else if (const char* c = std::getenv("NPS5_PSM_CACHE_DIR"); c != nullptr && *c != 0) {
-		s.dir = c;
-	} else if (const char* home = std::getenv("HOME"); home != nullptr) {
-		s.dir = std::string(home) + "/.nps5/psm";
+	} else {
+		s.dir = Why::GuardDir([](const char* name) { return std::getenv(name); });
 	}
+	s.blame = ParseBlameMode();
+	if (!s.version_override.empty()) {
+		s.version_tag = s.version_override;
+	} else if (const auto env_ver = SanitizeTag(std::getenv("NPS5_PSM_GUARD_VERSION")); !env_ver.empty()) {
+		s.version_tag = env_ver;
+	} else {
+		s.version_tag = NPS5_PSM_GUARD_VERSION_TAG;
+	}
+	s.deny_ttl_s = std::max<int64_t>(EnvI("NPS5_PSM_GUARD_DENY_TTL_S", kDefaultDenyTtlS), 0);
 	s.learned.clear();
+	s.strikes.clear();
 	if (!s.dir.empty()) {
+		const int64_t now_s = WallTimeS();
 		if (FILE* in = std::fopen(DenyPath(s).c_str(), "r"); in != nullptr) {
-			char line[64];
+			char line[256];
 			while (std::fgets(line, sizeof(line), in) != nullptr) {
 				char*      end  = nullptr;
 				const auto hash = std::strtoull(line, &end, 16);
-				if (end != line && hash != 0 && std::ranges::find(s.learned, hash) == s.learned.end()) {
+				if (end == line || hash == 0) continue;
+				bool        has_ver = false, has_exp = false, has_strikes = false;
+				std::string ver;
+				int64_t     exp     = 0;
+				uint32_t    strikes = 0;
+				for (const char* p = end; *p != 0;) {
+					while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+					if (*p == 0) break;
+					const char* tok = p;
+					while (*p != 0 && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+					const size_t len = static_cast<size_t>(p - tok);
+					if (len > 2 && tok[0] == 'v' && tok[1] == '=') {
+						has_ver = true;
+						ver.assign(tok + 2, len - 2);
+					} else if (len > 4 && std::strncmp(tok, "exp=", 4) == 0) {
+						char* eend = nullptr;
+						exp        = std::strtoll(tok + 4, &eend, 10);
+						if (eend != tok + 4) has_exp = true;
+					} else if (len > 2 && tok[0] == 's' && tok[1] == '=') {
+						char* send = nullptr;
+						strikes    = static_cast<uint32_t>(std::strtoul(tok + 2, &send, 10));
+						if (send != tok + 2) has_strikes = true;
+					}
+				}
+				if (has_ver) {
+					if (ver != s.version_tag) continue;
+				} else if (s.blame != BlameMode::Off) {
+					continue;
+				}
+				if (has_exp && exp > 0 && now_s >= exp) continue;
+				if (has_strikes) {
+					auto& cur = s.strikes[hash];
+					cur       = std::max(cur, strikes);
+					if (cur >= kStrikeThreshold && std::ranges::find(s.learned, hash) == s.learned.end()) {
+						s.learned.push_back(hash);
+					}
+				} else if (std::ranges::find(s.learned, hash) == s.learned.end()) {
 					s.learned.push_back(hash);
 				}
 			}
@@ -402,6 +583,31 @@ uint32_t LogClamp(const char* what, uint64_t value, uint32_t limit) {
 }
 
 } // namespace
+
+StallLimits StallLimitsOf(int family) noexcept {
+	const FamilyLimits* row = nullptr;
+	for (const auto& f: StallTable) {
+		if (f.family == family) row = &f;
+	}
+	if (row != nullptr) return row->limits;
+	StallLimits least = StallTable[0].limits; // a GPU that nobody tried: the least of all of them
+	for (const auto& f: StallTable) {
+		least.stop_ms = std::min(least.stop_ms, f.limits.stop_ms);
+		least.exit_ms = std::min(least.exit_ms, f.limits.exit_ms);
+	}
+	return least;
+}
+
+int AppleFamily(id<MTLDevice> device) noexcept {
+	// Newer than the newest row: not known (it would otherwise pass for the row below it).
+	if (device == nil || [device supportsFamily:static_cast<MTLGPUFamily>(1000 + NewestFamily + 1)]) return 0;
+	for (int family = NewestFamily; family >= 7; family--) {
+		if ([device supportsFamily:static_cast<MTLGPUFamily>(1000 + family)]) return family; // MTLGPUFamilyApple<n>
+	}
+	return 0;
+}
+
+uint64_t LongestStallMs() noexcept { return g_longest.load(std::memory_order_relaxed); }
 
 const Limits& GetLimits() noexcept { return g_limits; }
 
@@ -485,6 +691,12 @@ bool Denied(uint64_t guest_hash) noexcept {
 	return guest_hash != 0 && std::ranges::find(s.learned, guest_hash) != s.learned.end();
 }
 
+void SetVersionTag(const char* tag) noexcept {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	s.version_override = SanitizeTag(tag);
+}
+
 bool MemoryOk() noexcept {
 	auto& s = S();
 	if (s.device == nil || s.mem_limit == 0) return true;
@@ -515,9 +727,9 @@ bool Fatal(const char* why) noexcept {
 	g_stopped.store(true);
 	const auto now   = NowNs();
 	const auto since = s.in_flight.empty() ? now : std::max(s.last_progress_ns, s.in_flight.begin()->second.commit_ns);
-	Report(s, why, now > since ? (now - since) / Ms : 0);
+	const auto words = Report(s, why, now > since ? (now - since) / Ms : 0);
 	lock.unlock();
-	Leave(88);
+	Leave(s, Why::Reason::GpuStall, words);
 	return true;
 }
 
@@ -544,6 +756,14 @@ int NoteErrorForTest(uint64_t id, uint64_t now_ns, int code, const char* descrip
 	if (verdict == 2) Complete(id, now_ns);
 	return verdict - 1;
 }
+void SetFamilyForTest(int family) noexcept { S().family = family; } // (before ResetForTest)
+void SetWallTimeForTest(int64_t now_s) noexcept { g_wall_time_override.store(now_s, std::memory_order_relaxed); }
+uint32_t StrikesForTest(uint64_t guest_hash) noexcept {
+	auto&           s = S();
+	std::lock_guard lock(s.mutex);
+	const auto      it = s.strikes.find(guest_hash);
+	return it != s.strikes.end() ? it->second : 0;
+}
 uint64_t NoteLabelledCommitForTest(uint64_t now_ns, const char* label) noexcept { return Commit(now_ns, true, nullptr, label); }
 void ResetForTest(const char* dir) noexcept {
 	auto& s = S();
@@ -564,6 +784,7 @@ void ResetForTest(const char* dir) noexcept {
 	}
 	g_stopped.store(false);
 	g_leaving.store(false);
+	g_longest.store(0);
 	g_work.store(0);
 	g_clamps.store(0);
 	g_splits.store(0);
@@ -573,15 +794,18 @@ void Init(id<MTLDevice> device) {
 	auto& s = S();
 	{
 		std::lock_guard lock(s.mutex);
+		s.family = AppleFamily(device);
 		Setup(nullptr);
 		s.device = device;
+		Why::Forget(Why::Path([](const char* name) { return std::getenv(name); }, s.dir)); // an earlier process's
 		if (EnvI("NPS5_PSM_GUARD_THREAD", 1) == 0) s.fault_wait_ns = 0; // it is the thread that ends the wait
 		const auto pct = static_cast<uint64_t>(std::clamp<int64_t>(EnvI("NPS5_PSM_GUARD_MEM_PCT", 80), 10, 95));
 		s.mem_limit    = device != nil ? device.recommendedMaxWorkingSetSize / 100 * pct : 0;
 		std::fprintf(stderr,
-		             "[psm] guard: %s, stop %llu ms, exit %llu ms, device memory limit %llu MiB, learned deny %zu, dir %s\n",
+		             "[psm] guard: %s, stop %llu ms, exit %llu ms (GPU family %d%s), device memory limit %llu MiB, learned deny %zu, dir %s\n",
 		             s.enabled ? "on" : "OFF", static_cast<unsigned long long>(s.stop_ns / Ms),
-		             static_cast<unsigned long long>(s.exit_ns / Ms), static_cast<unsigned long long>(s.mem_limit >> 20),
+		             static_cast<unsigned long long>(s.exit_ns / Ms), s.family,
+		             StallLimitsProven(s.family) ? "" : ", NOT proven sooner than the system's own limit here", static_cast<unsigned long long>(s.mem_limit >> 20),
 		             s.learned.size(), s.dir.c_str());
 	}
 	if (!s.enabled || EnvI("NPS5_PSM_GUARD_THREAD", 1) == 0) return;

@@ -5,6 +5,7 @@
 #include "common/gthreadStats.h"
 #include "common/hangWatchdog.h"
 #include "common/hleWaitStats.h"
+#include "common/jobDiag.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -121,6 +122,24 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			*ptr_micros = (elapsed >= micros ? 0 : micros - elapsed);
 		}
 	};
+
+	// A Cancel drains its waiters with the mutex released between polls. A waiter that arrived in
+	// that window used to queue behind the SignalAll that had already gone out: the drain then
+	// never saw the waiter count reach zero and Set/Clear/Cancel (which all wait for status Set)
+	// spun for ever. It joins after the drain (the Cancel concerns the waiters present when it
+	// began); during a delete it is refused.
+	while (m_status == Status::Canceled) {
+		m_mutex.Unlock();
+		Common::Thread::SleepMicro(10);
+		m_mutex.Lock();
+	}
+	if (m_status == Status::Deleted) {
+		if (result != nullptr) {
+			*result = m_bits;
+		}
+		update_timeout();
+		return Result::Deleted;
+	}
 
 	if (m_single_thread && m_waiting_threads > 0) {
 		return Result::AlreadyWaiting;
@@ -302,7 +321,11 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	const auto mode   = DecodeEventFlagWaitMode(wait_mode);
+	const auto mode = DecodeEventFlagWaitMode(wait_mode);
+	const auto caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	using JD = Common::JobDiag::Phase;
+	Common::JobDiag::Note(Common::JobDiag::Call::EvfWait, JD::Begin, reinterpret_cast<uint64_t>(ef),
+	                      bit_pattern, wait_mode, caller);
 	auto       result = ef->Wait(bit_pattern, mode.wait, mode.clear, result_pat, timeout);
 
 	int ret = OK;
@@ -315,6 +338,8 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		case KernelEventFlagPrivate::Result::Deleted: ret = KERNEL_ERROR_EACCES; break;
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::EvfWait, JD::End, reinterpret_cast<uint64_t>(ef),
+	                      result_pat != nullptr ? *result_pat : 0, ret, caller);
 	return ret;
 }
 
@@ -343,6 +368,9 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		case KernelEventFlagPrivate::Result::Deleted: ret = KERNEL_ERROR_EBUSY; break;
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::EvfPoll, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(ef), bit_pattern, ret,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return ret;
 }
 
@@ -355,6 +383,9 @@ int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 
 	ef->Set(bit_pattern);
 
+	Common::JobDiag::Note(Common::JobDiag::Call::EvfSet, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(ef), bit_pattern, 0,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 
@@ -367,6 +398,9 @@ int KYTY_SYSV_ABI KernelClearEventFlag(KernelEventFlag ef, uint64_t bit_pattern)
 
 	ef->Clear(bit_pattern);
 
+	Common::JobDiag::Note(Common::JobDiag::Call::EvfClear, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(ef), bit_pattern, 0,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 
@@ -380,6 +414,9 @@ int KYTY_SYSV_ABI KernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern
 
 	ef->Cancel(set_pattern, num_wait_threads);
 
+	Common::JobDiag::Note(Common::JobDiag::Call::EvfCancel, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(ef), set_pattern, 0,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 

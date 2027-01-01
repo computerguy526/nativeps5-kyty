@@ -1868,6 +1868,7 @@ void EmitProgram(EmitterState& state) {
 		}
 	}
 	DefineGetBdaPointer(state);
+	DefineBdaReadFunction(state);
 	DefineBvhNodeTestFunction(state);
 	DefineBvh8IntersectFunction(state);
 	DefineIndirectFormatFunction(state);

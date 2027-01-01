@@ -34,11 +34,28 @@ int main() {
 	CHECK(ValidUtf8Title("A\xED\xA0\x80") == "A\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"); // surrogate
 	CHECK(ValidUtf8Title(std::string("ab\0cd", 5)) == "ab");
 	CHECK(ValidUtf8Title("").empty());
-	CHECK(ComposeTitle("Game", {}, true) == "Game");
-	CHECK(ComposeTitle("Game", {}, false) == "Game \xE2\x80\x94 loading\xE2\x80\xA6");
-	CHECK(ComposeTitle("Game", {.replay_done = 3, .replay_total = 9}, false) ==
-	      "Game \xE2\x80\x94 compiling shaders 3/9");
-	CHECK(ComposeTitle("Game", {.live = 2}, true) == "Game \xE2\x80\x94 compiling shader (live) 2");
+	CHECK(ComposeTitle("Game", {}, true, 700) == "Game");
+	CHECK(ComposeTitle("Game", {.live = 2}, true, 700) == "Game - compiling shader (live) 2");
+	// Until the first frame: the loading title, whatever is known of the game or being built.
+	CHECK(LoadingTitle(0) == "NativePS5 - loading.");
+	CHECK(LoadingTitle(499) == "NativePS5 - loading.");
+	CHECK(LoadingTitle(500) == "NativePS5 - loading..");
+	CHECK(LoadingTitle(1000) == "NativePS5 - loading...");
+	CHECK(LoadingTitle(1500) == "NativePS5 - loading.");
+	CHECK(ComposeTitle("", {}, false, 500) == "NativePS5 - loading..");
+	CHECK(ComposeTitle("Game", {.replay_done = 3, .replay_total = 9, .live = 1}, false, 1000) ==
+	      "NativePS5 - loading...");
+	// Asked 60 times a second, the window gets a title twice a second, then the game's own once.
+	{
+		TitleThrottle throttle;
+		int           sets = 0;
+		for (uint64_t ms = 0; ms < 6000; ms += 16)
+			sets += throttle.ShouldSet(ms, ComposeTitle("", {}, false, ms)) ? 1 : 0;
+		CHECK(sets == 12);
+		for (uint64_t ms = 6000; ms < 9000; ms += 16)
+			sets += throttle.ShouldSet(ms, ComposeTitle("Game", {}, true, ms)) ? 1 : 0;
+		CHECK(sets == 13);
+	}
 
 	TitleThrottle t;
 	CHECK(t.ShouldSet(1000, "a"));

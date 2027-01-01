@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/watchRange.h"
 #include "graphics/shader/shader.h"
 #include "kernel/guestReadNoFault.h"
+#include "keel/cap/capHook.h"
 #include "kernel/hostedGuard.h"
 #include "kernel/hostedRanges.h"
 #include "libs/errno.h"
@@ -3316,7 +3317,7 @@ static bool GuestReadCacheHolds(const GuestReadCache& cache, uint64_t generation
 	       vaddr - cache.base <= cache.size - size;
 }
 
-const void* GuestReadPtr(uint64_t vaddr, uint64_t size) noexcept {
+static const void* GuestReadPtrImpl(uint64_t vaddr, uint64_t size) noexcept {
 	if (!Hosted::g_active || vaddr == 0) {
 		return Guest::Ptr<const void>(vaddr);
 	}
@@ -3339,6 +3340,13 @@ const void* GuestReadPtr(uint64_t vaddr, uint64_t size) noexcept {
 	}
 	return cache.alias != nullptr ? cache.alias + (vaddr - cache.base)
 	                              : Guest::Ptr<const uint8_t>(vaddr);
+}
+
+// keelcap: the same lookup, plus the capture recorder's hook (one relaxed load when no capture runs).
+const void* GuestReadPtr(uint64_t vaddr, uint64_t size) noexcept {
+	const void* p = GuestReadPtrImpl(vaddr, size);
+	Keel::Cap::NoteGuestRead(vaddr, p, size);
+	return p;
 }
 
 // nps5 memtrk: GuestReadPtr's bytes copied to dst. A range that spans several registered ranges
@@ -3375,6 +3383,7 @@ void GuestReadCopy(void* dst, uint64_t vaddr, uint64_t size) noexcept {
 			}
 		}
 		if (spanned) {
+			Keel::Cap::NoteGuestRead(vaddr, dst, size);
 			static std::atomic<uint64_t> spanning {0};
 			if (spanning.fetch_add(1, std::memory_order_relaxed) == 0) {
 				std::fprintf(
@@ -3401,9 +3410,13 @@ bool GuestReadCopyNoFault(void* dst, uint64_t vaddr, uint64_t size) noexcept {
 	// Under the guard: no alias is freed (the host frees it after unregister_memory, which takes
 	// the exclusive guard) while it is read.
 	const Hosted::SharedGuard lock;
-	return Common::GuestReadNoFault::CopyUnlocked(
-	    Hosted::g_ranges, vaddr, size, static_cast<uint8_t*>(dst),
-	    [](uint64_t address) { return Guest::Ptr<const uint8_t>(address); });
+	const bool                copied = Common::GuestReadNoFault::CopyUnlocked(
+        Hosted::g_ranges, vaddr, size, static_cast<uint8_t*>(dst),
+        [](uint64_t address) { return Guest::Ptr<const uint8_t>(address); });
+	if (copied) {
+		Keel::Cap::NoteGuestRead(vaddr, dst, size);
+	}
+	return copied;
 }
 
 void Initialize() {

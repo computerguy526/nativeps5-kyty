@@ -753,6 +753,10 @@ void Write(CodecWriter& w, const BindingLayout& v) {
 	w.U32(v.mip_stats_count);
 	w.Words(v.user_data_registers);
 	WriteVector(w, v.descriptors);
+	if (GetCodegenOptions().call_target_slots) {
+		w.U32(v.call_target_dword);
+		w.U32(v.call_target_dwords);
+	}
 }
 
 void Read(CodecReader& r, BindingLayout& v) {
@@ -764,6 +768,10 @@ void Read(CodecReader& r, BindingLayout& v) {
 	v.mip_stats_count       = r.U32();
 	v.user_data_registers   = r.Words();
 	ReadVector(r, v.descriptors);
+	if (GetCodegenOptions().call_target_slots) {
+		v.call_target_dword  = r.U32();
+		v.call_target_dwords = r.U32();
+	}
 }
 
 void Write(CodecWriter& w, const DmaReadAccess& v) {

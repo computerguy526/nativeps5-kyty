@@ -15,6 +15,7 @@
 // Nothing is flipped: position is as Vulkan has it (y down, depth 0..w), unless a flag asks.
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/psm/psm_feedback_early.h"
 #include "graphics/shader/shader.h"
 
 #include <cstdint>
@@ -43,6 +44,22 @@ enum ShaderFlags : uint32_t {
 	// Vertex, no attributes: PS5 RECTLIST drawn as a triangle list of 6 vertices per rectangle:
 	// vertex_id v -> guest vertices 3*(v/6) + 0..2, the 4th corner is made from them.
 	ShaderFlagRectList = 1u << 3u,
+	// (NPS5_PSM_HELPER_CALLS=1, no bit of NPS5_PSM_SHADER_OPT) In a text of at least HelperCallMinBytes, the helpers the recompiler calls from
+	// many places (get_bda_pointer, the indirect_* buffer loads, bvh_node_test) are called, not inlined (MslCallHelpers): Metal's
+	// compiler takes minutes on software-RT kernels of 600k SPIR-V words with ~1,200-1,600 inlined copies.
+	ShaderFlagHelperCalls = 1u << 4u,
+	// Pixel (NPS5_PSM_DROP_DEPTH_EXPORT=1, chosen per draw): the depth export is left out (MslDropDepthExport: a local nothing reads),
+	// for a pass without a depth target. On the guest's GPU a Z export with no depth buffer goes nowhere; Metal refuses such a
+	// pipeline ("depthAttachmentPixelFormat is not valid and shader writes to depth") and the draw is lost.
+	ShaderFlagNoDepthExport = 1u << 5u,
+	// Compute (KYTY_DISPATCH_MERGE, psm_merge.h; never from NPS5_PSM_SHADER_OPT): [[buffer(0)]] is a table of {argument block,
+	// push constants} pointers, one entry per thread group; group g runs with entry g, and its gl_WorkGroupID reads 0 (a
+	// run of single-group dispatches as one dispatch). Refused for kernels that read the grid or take a loop budget.
+	ShaderFlagMergedGroups = 1u << 6u,
+	// Pixel (NPS5_PSM_FEEDBACK_EARLY=1, every pixel module; psm_feedback_early.h): a program whose only memory writes are the
+	// bindless feedback, with no discard and no depth / sample-mask export, declares [[early_fragment_tests]] (Metal otherwise
+	// tests depth after a memory-writing fragment function: no early-Z, no hidden-surface removal).
+	ShaderFlagFeedbackEarly = 1u << 7u,
 	// GPU time (on by default: GetShaderModule adds them, NPS5_PSM_SHADER_OPT=<mask of 1, 2, 4>):
 	// V_CVT_PKRTZ_F16_F32's integer emulation -> the hardware's half conversion (to nearest, so up
 	// to 1 ulp off; saturated at 65504 as the guest's).
@@ -89,12 +106,58 @@ enum ShaderFlags : uint32_t {
 	// Wave operations run in all lanes of their block (NPS5_PSM_WAVE_ALL): each is a statement of its own. Without
 	// it one that only an && or a ?: uses runs in the lanes where the condition holds.
 	ShaderFlagWaveAll = 1u << 23u,
+	// Compute: the loop budget depends on the program's loops: iterations = 2^29 words / the words of its largest loop
+	// (between 4,096 and the 262,144 of the shared budget), so that what a thread may spend has a worst case that does
+	// not grow with the program. Real inputs have to stay below it (NPS5_PSM_LOOP_COUNT=1; tests/psm/val/cs_ab.mm --budget).
+	ShaderFlagSizedBudget = 1u << 24u,
+	// A compare-and-swap's retry loop has 1,024 retries of its own per execution, not the shared budget.
+	ShaderFlagSwapCap = 1u << 25u,
+	// Compute: the loop budget is also capped per dispatch, from a constant the dispatch hands in ([[buffer(5)]], a uint4
+	// whose .w is the most loop iterations one thread may run, PsmDispatchBudget in psm_compute.h): work / (threads x words
+	// of the largest loop). ShaderReflection::loop_words says the program takes it. Not with ShaderFlagLoopReset.
+	ShaderFlagDispatchBudget = 1u << 26u,
+	// Compute (no bit of NPS5_PSM_SHADER_OPT: NPS5_PSM_LOOP_COUNT, a diagnostic): each thread says at its end whether it used up
+	// its loop budget, and the most iterations of all of them are kept (psm_loops.h), in the uint4 at [[buffer(2)]]. Not with
+	// ShaderFlagLoopReset, where a budget is none of the thread's.
+	ShaderFlagLoopCount = 1u << 27u,
+	// (NPS5_PSM_SHADER_OPT bit 1048576; keel-gmem A2, off until tests/psm/val/ptr_ab.mm has measured it.) get_bda_pointer first
+	// tests the affine guest -> GPU segments of the page table buffer's tail (psm_segptr.h), then the table.
+	ShaderFlagSegmentPtr = 1u << 28u,
+	// Compute (no bit of NPS5_PSM_SHADER_OPT: NPS5_PSM_PAGE_GROUPS=verify, a diagnostic, with NPS5_PSM_LOOP_COUNT=1): the reads keep
+	// their own look-ups (the values are those without groups) and each one is compared with what ShaderFlagPageGroups would
+	// have read; a difference sets bit 31 of the kernel's loop count slot word 3, and each thread that compared adds 1 to its
+	// low bits (psm_loops.h: Slot::pages). Without the loop count (no loop, or no NPS5_PSM_LOOP_COUNT) the reads stay ungrouped.
+	ShaderFlagPageVerify = 1u << 29u,
+	// Compute (NPS5_PSM_PAGE_GROUPS=strict, with NPS5_PSM_LOOP_COUNT=1): ShaderFlagPageGroups only in kernels that have a loop budget and only
+	// in the reads the verify form compares (behind the budget's line); every other kernel and read keeps its own look-ups.
+	ShaderFlagPageStrict = 1u << 30u,
+	// Pixel (NPS5_PSM_FEEDBACK_DROP=1, every pixel module; psm_feedback_early.h DropFeedback): the bindless feedback stores are
+	// taken out of programs whose other writes allow it (the host resolves every key of every non-runtime heap instead), so
+	// Metal tests depth early (also around discard) and hidden-surface removal works again.
+	ShaderFlagFeedbackDrop = 1u << 31u,
 };
+// Pixel (NPS5_PSM_FEEDBACK_EARLY=2, chosen per draw: psm_early_census.h TakesKillEarly): a program with a discard whose only memory
+// writes are the bindless feedback declares [[early_fragment_tests]] (psm_feedback_early.h KillEarlyOk). All 32 bits are taken, so it
+// shares ShaderFlagMergedGroups' bit, which only compute kernels may carry (a pixel stage never asks for merged groups).
+inline constexpr uint32_t ShaderFlagKillEarly = ShaderFlagMergedGroups;
+// Compute (NPS5_PSM_VECTOR_ROWS=1, every compute module; MslVectorRows). Shares ShaderFlagFeedbackEarly's bit, which only pixel
+// stages may carry.
+inline constexpr uint32_t ShaderFlagVectorRows = ShaderFlagFeedbackEarly;
+// Compute (NPS5_PSM_BDA_FAST=1, every compute module; MslBdaFast; changes only texts with ShaderFlagHelperCalls' called helper).
+// Shares ShaderFlagNoDepthExport's bit, which only pixel stages may carry.
+inline constexpr uint32_t ShaderFlagBdaFast = ShaderFlagNoDepthExport;
+inline constexpr uint32_t DispatchBudgetBufferIndex = 5;
+inline constexpr uint32_t LoopCountBufferIndex      = 2;
+// NPS5_PSM_BOUNDS=1: every bound on a kernel's loops, whatever NPS5_PSM_SHADER_OPT says (its bits 65536, 131072 and 262144):
+// no loop of a kernel can keep the GPU busy for long. Off until a run of each title with NPS5_PSM_LOOP_COUNT=1 has shown that
+// no thread of it ever runs out (psm_loops.h).
+inline constexpr bool     BoundsDefault    = false;
+inline constexpr uint32_t ShaderFlagBounds = ShaderFlagSizedBudget | ShaderFlagSwapCap | ShaderFlagDispatchBudget;
 // NPS5_PSM_WAVE_ALL's default.
 inline constexpr bool WaveAllDefault = true;
 // NPS5_PSM_SHADER_OPT's bits are these flags shifted down: 1 = ShaderFlagFastHalf and so on.
 inline constexpr uint32_t ShaderOptShift   = 8;
-inline constexpr uint32_t ShaderOptMask    = 0x3fffu;
+inline constexpr uint32_t ShaderOptMask    = 0x173fffu; // (bits 14 and 15 are flags that are no options)
 inline constexpr uint32_t ShaderOptDefault = 7;
 
 enum class SlotClass : uint8_t { Buffer, Texture, StorageTexture, Sampler };
@@ -120,6 +183,7 @@ struct ShaderReflection {
 	bool       uses_push      = false;
 	bool       uses_bindless  = false;
 	bool       uses_bda       = false; // reads the BDA page table (binding BdaPagetable)
+	uint32_t   loop_words     = 0;     // compute, ShaderFlagDispatchBudget: words of the largest loop; != 0: buffer 5 is read
 	bool       writes_memory  = false; // stores/atomics to buffers or storage textures
 	bool       early_tests    = false; // pixel: [[early_fragment_tests]]
 	bool       writes_depth   = false;
@@ -181,6 +245,24 @@ constexpr uint32_t ConverterVersion(uint32_t flags) {
 	return (flags >> ShaderOptShift & ShaderOptMask & ~7u) != 0 ? SpirvOptionsVersion : SpirvConverterVersion;
 }
 
+// (What is stored under a key stays found only as long as this is as it is.)
+constexpr uint64_t MixKey(uint64_t h, uint64_t v) {
+	h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+	h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ull;
+	h = (h ^ (h >> 27u)) * 0x94d049bb133111ebull;
+	return h ^ (h >> 31u);
+}
+// ShaderFlagSizedBudget's words: 2^29, or NPS5_PSM_SIZED_BUDGET_WORDS (for tests: how much margin real inputs have). Read once.
+[[nodiscard]] uint32_t SizedBudgetWords();
+// What a text depends on besides the guest shader and its SPIR-V: the converter and the options. graphics_budget, ray_nodes and
+// sized_words are those of this run; the last two count only for the texts that have them in it.
+constexpr uint64_t TextKey(uint32_t flags, uint32_t graphics_budget, uint32_t ray_nodes, uint32_t sized_words) {
+	auto key = MixKey(MixKey(ConverterVersion(flags), flags), graphics_budget);
+	if ((flags & ShaderFlagRayLimit) != 0) key = MixKey(key, ray_nodes);
+	if ((flags & ShaderFlagSizedBudget) != 0) key = MixKey(key, sized_words);
+	return key;
+}
+
 struct MslResult {
 	bool             ok = false;
 	std::string      msl; // entry point "main0"
@@ -190,6 +272,12 @@ struct MslResult {
 
 // Thread-safe. flags: ShaderFlags. missing_inputs (pixel): mask of input locations the vertex
 // function does not write (Metal refuses such a pipeline): they read as zero.
+// NPS5_PSM_FEEDBACK_EARLY: pixel texts converted with verdict v so far (psm_feedback_early.h; for tests and logs).
+[[nodiscard]] uint32_t FeedbackEarlyCount(FeedbackEarly::Verdict v);
+// NPS5_PSM_FEEDBACK_DROP: pixel texts converted with the flag so far, and how many of them had their feedback taken out.
+[[nodiscard]] uint32_t FeedbackDropCount(bool dropped);
+// NPS5_PSM_FEEDBACK_EARLY=2: pixel texts converted with ShaderFlagKillEarly so far; added: those that got early tests.
+[[nodiscard]] uint32_t KillEarlyCount(bool added);
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs = 0);
 
@@ -208,19 +296,47 @@ void                   SetRayNodeLimit(uint32_t nodes);
 // Returns the loops found.
 uint32_t MslResetLoopBudget(std::string& msl, uint32_t total);
 
+// ShaderFlagSizedBudget's budget of a kernel whose largest loop has so many words (ShaderReflection::loop_words).
+[[nodiscard]] uint32_t SizedComputeBudget(uint32_t loop_words);
+
+// A step of SpirvToMsl (tests): ShaderFlagLoopCount. False: not the expected form, the text stays. uncounted: the
+// compare-and-swap loops with a cap of their own outside of the entry point, whose end is not seen.
+// page_verify: also counts the threads that compared grouped page look-ups (MslGroupPages(msl, true) before it).
+bool MslLoopCount(std::string& msl, uint32_t* uncounted = nullptr, bool page_verify = false);
+
 // A step of SpirvToMsl (tests): bounds-checked dword reads without a branch. Returns the reads.
 uint32_t MslSelectReads(std::string& msl);
 // The same for reads of neighbouring dwords: one load for two to four of them. Returns the loads.
 uint32_t MslVectorReads(std::string& msl);
+// Compute (ShaderFlagVectorRows, NPS5_PSM_VECTOR_ROWS=1): runs of two to four bounds-checked dword reads of one descriptor buffer at
+// (X + 4k) + c, k = 0.. (the recompiler's buffer_load_dwordx2..x4 and s_buffer_load shapes) become one vector load when the whole
+// row is inside the buffer and its byte address does not wrap; otherwise the original reads run (exact on every input, no
+// read outside the buffer). Returns the rows. 0: no such row, or a volatile buffer in the text (the text stays).
+uint32_t MslVectorRows(std::string& msl);
+// Compute (ShaderFlagBdaFast, NPS5_PSM_BDA_FAST=1): in a text whose get_bda_pointer is a called function (ShaderFlagHelperCalls),
+// the look-up that finds its page becomes inline and only a missing page (fault bit + 0) calls the original, renamed
+// psm_bda_miss. Exact: a hit returns what the original returns. False: no such helper, or not the recompiler's form.
+bool MslBdaFast(std::string& msl);
 
 // A step of SpirvToMsl (tests): three or more reads in a row off one guest pointer look the page table
 // up once or twice (the first and the last read's page), as far as no read may be skipped in between.
 // The same pages are asked for, so the same ones are noted as missing. Returns the groups found.
-uint32_t MslGroupPages(std::string& msl);
+// verify (ShaderFlagPageVerify, needs MslLoopCount(msl, .., true) after it): the reads stay as they are and are compared.
+// behind_budget (also implied by verify; ShaderFlagPageStrict): only reads behind the entry point's psm_budget line are grouped.
+uint32_t MslGroupPages(std::string& msl, bool verify = false, bool behind_budget = false);
 
 // The text steps of SpirvToMsl (tests). Both return false when the text has not the expected form.
 bool MslDropInputs(std::string& msl, uint32_t missing_inputs);
 bool MslRectList(std::string& msl);
+// ShaderFlagNodeCall: a ray kernel's node test (bvh_node_test, emitted always inline) becomes a function that is called. True: there
+// was one. (Its kernels compile in 11-12 s instead of 18-20 s.)
+bool MslCallNodeTest(std::string& msl);
+// ShaderFlagHelperCalls: in a text of at least min_bytes, every always-inline helper named get_bda_pointer, psm_ptr_table, bvh_node_test
+// or indirect_* becomes a function that is called (noinline). Returns how many changed (0: a smaller text, or none there).
+inline constexpr size_t HelperCallMinBytes = size_t {1} << 20u; // 1 MiB of MSL (the RT kernels: 2.9-3.4 MB; ordinary kernels < 200 KB)
+uint32_t MslCallHelpers(std::string& msl, size_t min_bytes);
+// ShaderFlagNoDepthExport: the out struct's gl_FragDepth [[depth(..)]] goes, its writes go to a local. True: there was one.
+bool MslDropDepthExport(std::string& msl);
 
 // The texts of a pipeline's vertex and pixel function, rewritten so that the vertex function hands over only the
 // components the pixel function reads, packed into as few parameters as they need (inputs interpolated in the same
@@ -250,6 +366,20 @@ bool MslSwapOutputs(std::string& pixel, uint32_t a, uint32_t b);
 // over from its vertices is made at the end from those. What the pixel function gets is the same. False: there is
 // nothing of that kind, or it is not in the expected form; the text stays.
 bool MslFitMesh(std::string& msl, uint32_t pixel_inputs);
+
+// A mesh function's clip distances: the per-vertex block member of the text SPIRV-Cross makes has the vertex array's
+// dimension in front of the distance count ("[[clip_distance]] [32][1]", which Metal refuses) and is never copied
+// into the vertex. It becomes "[1]" (the distances of one vertex) and the copy is added. False: no such member, or
+// not in the expected form; the text stays.
+bool MslMeshClipDistance(std::string& msl);
+
+// NPS5_PSM_MESH_ENTRY_SIZES (default off): a mesh entry hands the size tables of its storage buffers
+// (`spvDescriptorSet0_buffersBufferSize`, a view's `buffers_u16BufferSize`) to the functions it calls, but SPIRV-Cross
+// declares them only in compute, vertex and pixel entries. `sizes`: (name, slot in spvBufferSizeConstants). Each name
+// that main0's body uses as a word, and that is neither a parameter of main0 nor declared in it, is declared at the
+// top of the body. Returns how many were added (0: the text stays).
+bool     MeshEntrySizesOn();
+uint32_t MslDeclareEntrySizes(std::string& msl, std::span<const std::pair<std::string, uint32_t>> sizes);
 
 // Reflection as bytes for the disk cache.
 std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl);

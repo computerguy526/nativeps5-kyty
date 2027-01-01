@@ -55,6 +55,9 @@ public:
 	void NotifyProgress();
 	// Some async compute queue has a submission that is not suspended. GPU thread.
 	[[nodiscard]] bool HasRunnableComputeWork();
+	// psm: whether the command thread can do anything but wait, a queue's work or another thread's command; `progress` changes
+	// with everything it gets done (graphics/psm/psm_runon.h). On that thread.
+	[[nodiscard]] bool CanGoOn(uint64_t& progress);
 
 	// End-of-pipe labels whose guest write is deferred to their tick's completion (see
 	// CommandProcessor::TryDeferLabel). Registration and completion run on the GPU thread.
@@ -170,6 +173,7 @@ private:
 	std::map<uint64_t, uint64_t>                   m_consumed_ticks;
 	Common::CondVar                                m_done_progress;
 	uint32_t                                       m_next_queue        = 0;
+	uint64_t                                       m_progress          = 0; // CanGoOn (the command thread)
 	uint32_t                                       m_submission_count  = 0;
 	bool                                           m_processing        = false;
 	bool                                           m_graphics_done     = true;

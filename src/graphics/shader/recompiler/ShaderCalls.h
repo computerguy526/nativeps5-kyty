@@ -60,6 +60,8 @@ void CallTableTargets(const CallTableView& view, std::span<const uint32_t> words
 // target that leaves the set between two scans takes the skip path of the expansion.
 // KYTY_SHADER_CALLS_STICKY (default on): ShaderCallExpander::sticky.
 [[nodiscard]] bool StickyExpansionsDefault();
+// KYTY_CALL_TARGET_SLOTS_MAX=N (default: KYTY_SHADER_CALLS_TOPK, else 4): ShaderCallExpander::slot_cap.
+[[nodiscard]] uint32_t CallTargetSlotCap();
 
 // KYTY_CALL_PARTITIONS=1 (default off; on in the GT7 / PPSA03671 presets): a compute program whose
 // one call is a table call with at least KYTY_CALL_PARTITION_MIN targets (default 16), and whose
@@ -114,6 +116,9 @@ public:
 		uint64_t                                     digest = 0; // XXH3-64 of the code
 		// Where each placed callee body is in `code`.
 		std::shared_ptr<const std::vector<Decoder::ShaderCallBody>> bodies;
+		// KYTY_CALL_TARGET_SLOTS (target_slots): the call-target dwords this dispatch passes
+		// (BindingLayout::call_target_dword; slot k = guest address low, high). Null otherwise.
+		std::shared_ptr<const std::vector<uint32_t>> slots;
 	};
 
 	// A callee whose body keeps an expansion from translating (diagnosed after the translation of
@@ -142,15 +147,32 @@ public:
 	// Once every call of a program reaches two targets, that expansion is kept for every table
 	// (targets outside it take the skip path): changing tables compile no new pipelines.
 	bool sticky = StickyExpansionsDefault();
+	// KYTY_CALL_TARGET_SLOTS (set by a renderer that fills the slots; psm): the expansions compare
+	// targets against per-dispatch slots (Decoder::ShaderCallSite::target_slots), so their words and
+	// digest do not depend on where the callees are. Which targets a call places is remembered by
+	// callee content (SetSlotMemory): a session places the targets the earlier ones placed, found
+	// by their code wherever they are now, so the expansion (and its pipeline) is the same. A call
+	// places at most slot_cap targets (KYTY_SHADER_CALLS_TOPK when set, else 4: remembered ones
+	// first, then the ones most records name, then by content); it keeps them for the session
+	// (sticky pinning is not used) and adds newly named ones while it has room. Every table target
+	// it does not place is logged once (its calls take the skip path).
+	bool     target_slots = false;
+	uint32_t slot_cap     = CallTargetSlotCap();
+	// target_slots: the file of the remembered choices ("shader_hash call_pc content" in hex per
+	// line, appended as targets are placed). Read once; empty: nothing remembered.
+	void SetSlotMemory(const std::string& path);
 
 private:
 	struct TableState {
 		uint64_t              digest     = 0;
 		uint32_t              scanned_at = 0;
 		std::vector<uint64_t> targets; // ascending
+		std::map<uint64_t, uint32_t> records; // target_slots: records naming each target
 	};
 	struct Call {
 		ShaderCall                                                               trace;
+		std::set<uint64_t> seen;    // target_slots: the targets placed (kept for the session)
+		std::set<uint64_t> skipped; // target_slots: table targets not placed (logged once each)
 		std::map<std::tuple<uint64_t, uint64_t, uint32_t, uint32_t>, TableState> tables; // by view
 	};
 	struct Cached {
@@ -183,6 +205,11 @@ private:
 	           const CompileOptions& options, const Decoder::ShaderCodeReader& read,
 	           CallPartitionRun& run);
 
+	static uint64_t CalleeContent(uint64_t address, const Decoder::ShaderCodeReader& read);
+	void PlaceSlotTargets(Call& call, std::span<const uint64_t> named,
+	                      const std::map<uint64_t, uint32_t>& records, const CompileOptions& options,
+	                      const Decoder::ShaderCodeReader& read);
+
 	bool Refresh(Program& program, std::span<const uint32_t> code, uint64_t base,
 	             const CompileOptions& options, const Decoder::ShaderCodeReader& read);
 
@@ -193,6 +220,10 @@ private:
 	// KYTY_CALL_PARTITION_MEMORY: remembered (shader hash, target) pairs and the file they go to.
 	std::set<std::pair<uint64_t, uint64_t>> m_memory;
 	std::string                             m_memory_path;
+	// target_slots: remembered (shader hash, call pc) -> callee contents, and their file.
+	std::map<std::pair<uint64_t, uint32_t>, std::vector<uint64_t>> m_slot_memory;
+	std::string                                                      m_slot_memory_path;
+	bool                                                             m_slot_memory_read = false;
 	// Every expansion handed out stays alive: a compile may still read one that was replaced.
 	std::vector<std::shared_ptr<const std::vector<uint32_t>>> m_retained;
 };

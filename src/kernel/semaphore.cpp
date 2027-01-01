@@ -4,6 +4,7 @@
 #include "common/gthreadStats.h"
 #include "common/hangWatchdog.h"
 #include "common/hleWaitStats.h"
+#include "common/jobDiag.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -332,6 +333,10 @@ int KYTY_SYSV_ABI KernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	const auto caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::SemaWait, Common::JobDiag::Phase::Begin,
+	                      reinterpret_cast<uint64_t>(sem), static_cast<uint64_t>(need),
+	                      time != nullptr ? static_cast<int64_t>(*time) : -1, caller);
 	auto result = sem->Wait(need, time);
 
 	int ret = OK;
@@ -344,6 +349,8 @@ int KYTY_SYSV_ABI KernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EACCES; break;
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::SemaWait, Common::JobDiag::Phase::End,
+	                      reinterpret_cast<uint64_t>(sem), static_cast<uint64_t>(need), ret, caller);
 	return ret;
 }
 
@@ -366,6 +373,9 @@ int KYTY_SYSV_ABI KernelPollSema(KernelSema sem, int need) {
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EBUSY; break;
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::SemaPoll, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(sem), static_cast<uint64_t>(need), ret,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return ret;
 }
 
@@ -386,6 +396,9 @@ int KYTY_SYSV_ABI KernelSignalSema(KernelSema sem, int count) {
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EINVAL; break;
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::SemaSignal, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(sem), static_cast<uint64_t>(count), ret,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return ret;
 }
 
@@ -408,6 +421,9 @@ int KYTY_SYSV_ABI KernelCancelSema(KernelSema sem, int count, int* threads) {
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EINVAL; break;
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::SemaCancel, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(sem), static_cast<uint64_t>(count), ret,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return ret;
 }
 

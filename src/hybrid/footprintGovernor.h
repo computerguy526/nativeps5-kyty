@@ -128,6 +128,10 @@ inline std::atomic<uint32_t> g_footprint_budget_permille {1000};
 inline std::atomic<bool>     g_footprint_pool_flush {false};
 // Published by the same thread while a level release window is open (hybrid/levelRelease.h).
 inline std::atomic<uint32_t> g_level_budget_permille {1000};
+// Called by the same thread with each sample (every 250 ms): the footprint as the limit counts it and the limit, MiB.
+// The renderer installs it (psm: how many shader/pipeline builds run at once, graphics/psm/psm_memcap.h). Must be quick.
+using FootprintListener = void (*)(uint64_t counted_mib, uint64_t limit_mib);
+inline std::atomic<FootprintListener> g_footprint_listener {nullptr};
 
 [[nodiscard]] inline uint64_t FootprintScaledBudget(uint64_t budget) {
 	return ScaledBudget(budget,

@@ -33,6 +33,16 @@ struct MatchStats {
 };
 MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved);
 
+// A pixel stage of the list once more, in the form a draw of a session asked for it: the session's pipeline is in no
+// list (so MatchDraws, which goes by the list's pipelines, makes no twin), and its targets are others than the
+// Vulkan renderer's (a swapped channel order, integers: the forms of MatchDraws). `guest` is the session's
+// GuestShader of it; keys are hashes, so the form is found by trying each written target's forms, with the
+// permutation's own push data and then every one up to max_push. Adds the shader and one permutation of
+// `permutation` to the list (keys and state only, as the list's own). The permutation's number; UINT32_MAX: not a
+// pixel stage, its inputs are not what its key says, or no form makes the key (then the list is unchanged).
+// cache_tool harvest.
+uint32_t AddPixelForm(PipelineList::File& list, uint32_t permutation, uint64_t guest, uint32_t max_push = 40);
+
 // What this renderer's own sessions learned, in the list itself (its section MetalPipelines): pipelines of
 // the list's stages that the Vulkan renderer does not have, above all those of passes with more targets than
 // a draw has (psm_pass.h). Written by cache_tool harvest.
@@ -42,6 +52,14 @@ MatchStats MatchDraws(PipelineList::File& list, PipelineList::Resolved& resolved
 //                     set follows with the larger one. How many.
 size_t AddLearned(const PipelineList::File& list, Records& records);
 size_t AddMergedPasses(Records& records, size_t listed);
+
+// Pixel stages with the mip statistics (psm_lodstats.h). A list has none, but what sessions learned names some that
+// draws asked for, and so says that this title has textures which are counted. records.shaders[0, listed) are the
+// list's own. All: then every pipeline with a pixel stage follows with that stage's counting one (which one a draw asks
+// for depends on its textures, so a level nobody played yet may ask for any); Seen: those of the pixel stages that were
+// asked for, in whatever pass and with whatever vertex stage. How many. None: nothing asks for them, they are taken out.
+enum class CountingStages : uint8_t { None, Seen, All };
+size_t AddCounting(Records& records, size_t listed, CountingStages which);
 
 // Appends the list's records to `out`, the list's order kept.
 void FromPipelineList(const PipelineList::File& list, Records& out, ListStats& stats);

@@ -620,6 +620,30 @@ uint32_t ConvertClipCoordinateHomogeneous(EmitterState& state, uint32_t coordina
 	return ndc;
 }
 
+// KYTY_POSITION_NONFINITE_CULL: a primitive with a vertex whose position holds an inf or a NaN is
+// discarded by the guest GPU; Apple GPUs cull only the NaN case (an inf acts as a point at infinity
+// and fills to the screen edge). Integer compares on the bit pattern (fast-math cannot fold them),
+// then the whole position becomes the quiet NaN 0x7FC00000, which every placement culls.
+uint32_t EmitPositionNonFiniteCull(EmitterState& state, uint32_t position) {
+	const auto uvec4  = TypeU32Vector(state, 4);
+	const auto splat = [&](uint32_t value) {
+		const auto c = ConstantU32(state, value);
+		const auto v = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, uvec4, v, c, c, c, c);
+		return v;
+	};
+	const auto bits   = Unary(state, spv::OpBitcast, uvec4, position);
+	const auto mag    = Binary(state, spv::OpBitwiseAnd, uvec4, bits, splat(0x7FFFFFFFu));
+	const auto nonfin = Binary(state, spv::OpUGreaterThanEqual, TypeBoolVector(state, 4), mag,
+	                           splat(0x7F800000u));
+	const auto kill   = Unary(state, spv::OpAny, TypeBool(state), nonfin);
+	const auto kill4  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4), kill4, kill, kill,
+	                          kill, kill);
+	const auto out = Select(state, uvec4, kill4, splat(0x7FC00000u), bits);
+	return Unary(state, spv::OpBitcast, TypeF32Vector(state, 4), out);
+}
+
 uint32_t ConvertPositionToClipSpace(EmitterState& state, uint32_t position) {
 	const auto& transform = state.input_info.vertex->clip_space;
 	uint32_t    components[4] {};
@@ -836,6 +860,10 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                          mapping.Map(3));
 				value = mapped;
 			}
+		}
+		if (exp.kind == IR::ExportTargetKind::Position && exp.index == 0 &&
+		    GetCodegenOptions().position_nonfinite_cull) {
+			value = EmitPositionNonFiniteCull(state, value);
 		}
 		if (exp.kind == IR::ExportTargetKind::Position &&
 		    (state.input_info.vertex->clip_space.enabled ||

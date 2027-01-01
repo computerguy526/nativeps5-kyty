@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
 namespace {
@@ -451,6 +452,14 @@ bool ExpandShaderCalls(std::span<const uint32_t> code, uint64_t base,
 	for (const auto& site: sites) {
 		if (site.split_callee) relative_base = site.shader_base;
 	}
+	// KYTY_CALL_TARGET_SLOTS: one slot per distinct target address, numbered in emission order.
+	std::map<uint64_t, uint32_t> slot_index;
+	const auto                   slot_of = [&](uint64_t address) {
+        const auto [found, inserted] =
+            slot_index.try_emplace(address, static_cast<uint32_t>(expansion.slot_targets.size()));
+        if (inserted) expansion.slot_targets.push_back(address);
+        return found->second;
+	};
 	std::vector<uint32_t>        result;
 	std::map<uint32_t, uint32_t> main_pc; // guest pc -> word in `result`
 	Branches                     main_branches;
@@ -651,6 +660,54 @@ bool ExpandShaderCalls(std::span<const uint32_t> code, uint64_t base,
 				merge(exits);
 				return true;
 			};
+			// KYTY_CALL_TARGET_SLOTS: the targets in the order of their code (a digest of the
+			// callee words, then their length; the address only between identical callees, whose
+			// bodies are the same words), each compared against its slot in a chain of
+			// selections: compare, a match runs the body, a miss goes on to the next compare, the
+			// last miss takes the skip path. No guest address of a callee is in the words.
+			std::vector<size_t> slot_order(site.addresses.size());
+			for (size_t t = 0; t < slot_order.size(); t++) slot_order[t] = t;
+			if (site.target_slots) {
+				const auto content = [&](size_t t) {
+					const auto& words = functions.at({site.addresses[t], site.return_reg}).code;
+					uint64_t    hash  = 0xcbf29ce484222325ull; // FNV-1a over the words
+					for (const auto word: words) {
+						for (uint32_t b = 0; b < 4u; b++) {
+							hash = (hash ^ ((word >> (b * 8u)) & 0xffu)) * 0x100000001b3ull;
+						}
+					}
+					return std::tuple {hash, words.size(), site.addresses[t]};
+				};
+				std::ranges::sort(slot_order, {}, content);
+			}
+			std::function<bool(size_t, uint32_t)> emit_chain;
+			emit_chain = [&](size_t i, uint32_t restore) -> bool {
+				std::vector<uint32_t> exits;
+				const auto            t = slot_order[i];
+				result.push_back(EncodeCallStateWord(CallStateOp::TargetSlotCompare, 2u));
+				result.push_back(site.source_reg);
+				result.push_back(slot_of(site.addresses[t]));
+				const auto miss = static_cast<uint32_t>(result.size());
+				result.push_back(SCbranchScc0);
+				if (restore != 0) result.push_back(restore);
+				if (!emit_body(functions.at({site.addresses[t], site.return_reg}), exits))
+					return false;
+				relocations.emplace_back(miss, static_cast<uint32_t>(result.size()));
+				if (i + 1u < slot_order.size()) {
+					if (!emit_chain(i + 1u, restore)) return false;
+				} else {
+					skip(restore);
+				}
+				merge(exits);
+				return true;
+			};
+			const auto emit_slots = [&](uint32_t restore) -> bool {
+				if (slot_order.empty()) {
+					skip(restore);
+					return true;
+				}
+				return emit_chain(0, restore);
+			};
 			bool emitted = false;
 			if (site.split_callee && (site.partition || site.addresses.size() > 1u)) {
 				reason = "a call-split callee with more than one target";
@@ -684,6 +741,17 @@ bool ExpandShaderCalls(std::span<const uint32_t> code, uint64_t base,
 				relocations.emplace_back(select, static_cast<uint32_t>(result.size()));
 				emitted = emitted && emit_partition(SetScc1);
 				merge(exits);
+			} else if (site.target_slots && dual) {
+				const auto select = static_cast<uint32_t>(result.size());
+				result.push_back(SCbranchScc1);
+				std::vector<uint32_t> exits;
+				emitted = emit_slots(SetScc0);
+				exits.push_back(branch());
+				relocations.emplace_back(select, static_cast<uint32_t>(result.size()));
+				emitted = emitted && emit_slots(SetScc1);
+				merge(exits);
+			} else if (site.target_slots) {
+				emitted = emit_slots(0);
 			} else if (dual) {
 				const auto select = static_cast<uint32_t>(result.size());
 				result.push_back(SCbranchScc1);

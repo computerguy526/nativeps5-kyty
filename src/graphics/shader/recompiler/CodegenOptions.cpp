@@ -150,6 +150,26 @@ CodegenOptions FromEnvironment() {
 	    EnvFlag("KYTY_PS_HELPER_ATOMICS_SKIP", options.ps_helper_atomics_skip);
 	options.volatile_loads         = EnvFlag("KYTY_VOLATILE_LOADS", options.volatile_loads);
 	options.indirect_coherent      = EnvFlag("KYTY_INDIRECT_COHERENT", options.indirect_coherent);
+	options.coherent_bda_atomic =
+	    EnvFlag("KYTY_COHERENT_BDA_ATOMIC", options.coherent_bda_atomic);
+	options.global_stores = EnvFlag("KYTY_GLOBAL_STORES", options.global_stores);
+	options.coherent_buffer_atomic =
+	    EnvFlag("KYTY_COHERENT_BUFFER_ATOMIC", options.coherent_buffer_atomic);
+	if (const auto* list = std::getenv("KYTY_COHERENT_BUFFER_ATOMIC_ONLY"); list != nullptr) {
+		std::string_view text(list);
+		while (!text.empty()) {
+			const auto comma = text.find(',');
+			const auto token = std::string(text.substr(0, comma));
+			if (!token.empty()) {
+				options.coherent_buffer_atomic_only.push_back(
+				    std::strtoull(token.c_str(), nullptr, 16));
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			text.remove_prefix(comma + 1);
+		}
+	}
 	options.buffer_pair_atomic     = EnvFlag("KYTY_BUFFER_PAIR_ATOMIC", options.buffer_pair_atomic);
 	options.indirect_format_compact =
 	    EnvFlag("KYTY_INDIRECT_FORMAT_COMPACT", options.indirect_format_compact);
@@ -160,9 +180,41 @@ CodegenOptions FromEnvironment() {
 	}
 	options.cfg_clone_exits   = EnvFlag("KYTY_CFG_CLONE_EXITS", options.cfg_clone_exits);
 	options.cfg_clone_regions = EnvFlag("KYTY_CFG_CLONE_REGIONS", options.cfg_clone_regions);
+	options.cfg_break_merge   = EnvFlag("KYTY_CFG_BREAK_MERGE", options.cfg_break_merge);
+	options.cfg_skip_route    = EnvFlag("KYTY_CFG_SKIP_ROUTE", options.cfg_skip_route);
+	options.cfg_skip_route_rt = EnvFlag("KYTY_CFG_SKIP_ROUTE_RT", options.cfg_skip_route_rt);
+	// wolvperf15: per-shader gate of the CFG structuring words.
+	if (const auto* only = std::getenv("KYTY_CFG_ONLY"); only != nullptr) {
+		bool ok              = false;
+		options.cfg_only     = ParseCfgHashList(only, &ok);
+		options.cfg_only_set = true;
+		if (!ok || options.cfg_only.empty()) {
+			std::fprintf(stderr,
+			             "[cfg] ERROR: KYTY_CFG_ONLY=%s %s: the CFG words act on no program\n", only,
+			             ok ? "holds no hash" : "cannot be read");
+		}
+	}
+	if (const auto* deny = std::getenv("KYTY_CFG_DENY"); deny != nullptr) {
+		bool ok          = false;
+		options.cfg_deny = ParseCfgHashList(deny, &ok);
+		if (!ok) {
+			std::fprintf(stderr, "[cfg] ERROR: KYTY_CFG_DENY=%s cannot be read: no deny list\n",
+			             deny);
+		}
+	}
+	if (options.cfg_only_set || !options.cfg_deny.empty()) {
+		std::fprintf(stderr, "[cfg] per-shader CFG words: only=%s%zu deny=%zu\n",
+		             options.cfg_only_set ? "" : "(all) ", options.cfg_only.size(),
+		             options.cfg_deny.size());
+	}
+	options.call_target_slots = EnvFlag("KYTY_CALL_TARGET_SLOTS", options.call_target_slots);
 	options.indirect_raw_outline =
 	    EnvFlag("KYTY_INDIRECT_RAW_OUTLINE", options.indirect_raw_outline);
 	options.huge_helper_outline = EnvFlag("KYTY_HUGE_HELPER_OUTLINE", options.huge_helper_outline);
+	options.bda_read_call       = EnvFlag("KYTY_BDA_READ_CALL", options.bda_read_call);
+	if (const auto* words = std::getenv("KYTY_BDA_READ_CALL_WORDS"); words != nullptr && *words != 0) {
+		options.bda_read_call_words = static_cast<uint32_t>(std::strtoul(words, nullptr, 10));
+	}
 	options.null_buffer_share   = EnvFlag("KYTY_NULL_BUFFER_SHARE", options.null_buffer_share);
 	options.bounded_key_images  = EnvFlag("KYTY_BOUNDED_KEY_IMAGES", options.bounded_key_images);
 	options.drop_graphics_indirect_stores =
@@ -306,6 +358,7 @@ CodegenOptions FromEnvironment() {
 	options.mad_flush         = EnvFlag("KYTY_MAD_FLUSH", options.mad_flush);
 	options.position_slice_lds = EnvFlag("KYTY_POSITION_SLICE_LDS", options.position_slice_lds);
 	options.f16_exact_round   = EnvFlag("KYTY_F16_EXACT_ROUND", options.f16_exact_round);
+	options.f64_int_compare   = EnvFlag("KYTY_F64_INT_COMPARE", options.f64_int_compare);
 	options.movrel_full_m0    = EnvFlag("KYTY_MOVREL_FULL_M0", options.movrel_full_m0);
 	options.omod_zero         = EnvFlag("KYTY_OMOD_ZERO", options.omod_zero);
 	options.cvt_f32_f64_inf   = EnvFlag("KYTY_CVT_F32_F64_INF", options.cvt_f32_f64_inf);
@@ -390,6 +443,7 @@ CodegenOptions FromEnvironment() {
 		options.ps_per_vertex = EnvFlag("KYTY_PS_PER_VERTEX", options.ps_per_vertex);
 	}
 	options.clip_guard    = EnvFlag("KYTY_CLIP_GUARD", options.clip_guard);
+	options.position_nonfinite_cull = EnvFlag("KYTY_POSITION_NONFINITE_CULL", options.position_nonfinite_cull);
 	options.lds_slots         = EnvFlagVendor("KYTY_LDS_SLOTS", options.lds_slots);
 	options.float_store_clamp = EnvFlag("KYTY_FLOAT_STORE_CLAMP", options.float_store_clamp);
 	options.vte_cntl          = EnvFlag("KYTY_VTE_CNTL", options.vte_cntl);
@@ -661,6 +715,50 @@ bool Wave64WarpsShaderAllowed(uint64_t shader_hash) {
 	                           shader_hash)) &&
 	       !std::binary_search(options.wave64_warps_deny.begin(), options.wave64_warps_deny.end(),
 	                           shader_hash);
+}
+
+bool CfgWordsShaderAllowed(uint64_t shader_hash, bool hash_known) {
+	const auto& options = Storage();
+	if (!options.cfg_only_set && options.cfg_deny.empty()) {
+		return true;
+	}
+	if (!hash_known) {
+		return !options.cfg_only_set;
+	}
+	return (!options.cfg_only_set ||
+	        std::binary_search(options.cfg_only.begin(), options.cfg_only.end(), shader_hash)) &&
+	       !std::binary_search(options.cfg_deny.begin(), options.cfg_deny.end(), shader_hash);
+}
+
+std::vector<uint64_t> ParseCfgHashList(const char* value, bool* ok) {
+	*ok = true;
+	if (value == nullptr || value[0] == '\0') {
+		return {};
+	}
+	if (std::strchr(value, '/') != nullptr) {
+		return ReadHashFile(value, ok);
+	}
+	std::vector<uint64_t> out;
+	const char*           p = value;
+	while (*p != '\0') {
+		while (*p == ',' || *p == ' ' || *p == '\t' || *p == ';') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		char*      end  = nullptr;
+		const auto hash = std::strtoull(p, &end, 16);
+		if (end == p) {
+			*ok = false; // not a hex number: stop, keep what was read
+			break;
+		}
+		out.push_back(hash);
+		p = end;
+	}
+	std::sort(out.begin(), out.end());
+	out.erase(std::unique(out.begin(), out.end()), out.end());
+	return out;
 }
 
 bool SelectivePrecisionApplies(uint64_t shader_hash, const char* stage) {

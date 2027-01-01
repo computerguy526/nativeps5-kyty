@@ -23,6 +23,13 @@ void StoreCallState(EmitterState& state, uint32_t address, uint32_t value) {
 } // namespace
 
 uint32_t EmitCallStateParam(EmitterState& state, IR::Value index) {
+	// KYTY_CALL_TARGET_SLOTS: the call-target block.
+	if (index.IsImmediate() && index.U32() >= IR::CallTargetParamBase) {
+		const auto slot  = index.U32() - IR::CallTargetParamBase;
+		const auto first = state.program.bindings.call_target_dword;
+		EXIT_IF(first == IR::PushData::NoStart || slot >= state.program.bindings.call_target_dwords);
+		return EmitShaderDataDwordLoad(state, first + slot);
+	}
 	const auto start = state.program.bindings.call_state_dword;
 	EXIT_IF(start == IR::PushData::NoStart || !index.IsImmediate() ||
 	        index.U32() >= IR::BindingLayout::CallStateDwords);

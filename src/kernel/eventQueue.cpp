@@ -5,6 +5,7 @@
 #include "common/gthreadStats.h"
 #include "common/hangWatchdog.h"
 #include "common/hleWaitStats.h"
+#include "common/jobDiag.h"
 #include "common/logging/log.h"
 #include "common/paceLog.h"
 #include "common/profiler.h"
@@ -574,7 +575,11 @@ int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t f
 		return KERNEL_ERROR_EBADF;
 	}
 
-	return owner->TriggerEvent(ident, filter, trigger_data);
+	const int result = owner->TriggerEvent(ident, filter, trigger_data);
+	Common::JobDiag::Note(Common::JobDiag::Call::EqTrigger, Common::JobDiag::Phase::Point,
+	                      static_cast<uint64_t>(eq), static_cast<uint64_t>(ident), result,
+	                      reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	return result;
 }
 
 int KYTY_SYSV_ABI KernelDeleteEvent(KernelEqueue eq, uintptr_t ident, int16_t filter) {
@@ -635,6 +640,10 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
 	     Common::Thread::GetThreadIdUnique());
 
+	const auto jd_caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::EqWait, Common::JobDiag::Phase::Begin,
+	                      static_cast<uint64_t>(eq), static_cast<uint64_t>(num),
+	                      timo != nullptr ? static_cast<int64_t>(*timo) : -1, jd_caller);
 	const uint64_t pace_begin = PaceLog::Enabled() ? PaceLog::NowNs() : 0;
 	if (timo == nullptr) {
 		*out = owner->WaitForEvents(ev, num, 0);
@@ -664,6 +673,9 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		                  *out, owner->GetName().c_str());
 	}
 
+	Common::JobDiag::Note(Common::JobDiag::Call::EqWait, Common::JobDiag::Phase::End,
+	                      static_cast<uint64_t>(eq),
+	                      *out > 0 ? static_cast<uint64_t>(ev[0].ident) : 0, *out, jd_caller);
 	if (*out == KERNEL_ERROR_EBADF) {
 		return KERNEL_ERROR_EBADF;
 	}

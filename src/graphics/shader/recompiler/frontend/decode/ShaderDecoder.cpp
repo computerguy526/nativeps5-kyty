@@ -425,6 +425,16 @@ void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Inst
 		case Family::MIMG: DecodeMimg(pc, code, word_index, inst); return;
 		case Family::EXP: DecodeExp(pc, code, word_index, inst); return;
 		default:
+			// A word that is no RDNA2 family (seen once: 0xfcbc26bf at pc 0x5948 of a 23 KB PS,
+			// not repeated: data or a desynchronised read). KYTY_SKIP_UNDECODABLE=1: the program is
+			// marked undecodable (its pass is not rendered) instead of ending the session.
+			if (SkipUndecodable()) {
+				NoteUndecodable(pc, code[word_index]);
+				inst.pc = pc;
+				SetUnsupported(inst, Family::Unknown, 0u, "word is no RDNA2 instruction family");
+				SetRawWords(inst, code, word_index, 1u);
+				return;
+			}
 			EXIT("unknown RDNA2 instruction family at pc 0x%08x, raw=0x%08x", pc, code[word_index]);
 	}
 }

@@ -1,3 +1,4 @@
+#include "graphics/dump_io.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/alignment.h"
@@ -3087,7 +3088,7 @@ bool TextureCache::DebugDumpImageFull(uint64_t address, uint32_t want_width, uin
 		if (guest_size != 0) {
 			std::vector<uint8_t> guest(guest_size);
 			if (LibKernel::Memory::TryReadBacking(address, guest.data(), guest_size)) {
-				if (std::FILE* file = std::fopen((path + ".guest").c_str(), "wb");
+				if (std::FILE* file = Libs::Graphics::DumpIo::Open(path + ".guest", "wb");
 				    file != nullptr) {
 					std::fwrite(guest.data(), 1, guest.size(), file);
 					std::fclose(file);
@@ -3104,7 +3105,7 @@ bool TextureCache::DebugDumpImageFull(uint64_t address, uint32_t want_width, uin
 		    image.IsBufferModified() ? 1 : 0, path.c_str());
 		m_scheduler.DeferOperation([buffer, size, path] {
 			buffer->Invalidate(0, size);
-			if (std::FILE* file = std::fopen((path + ".raw").c_str(), "wb"); file != nullptr) {
+			if (std::FILE* file = Libs::Graphics::DumpIo::Open(path + ".raw", "wb"); file != nullptr) {
 				std::fwrite(buffer->Mapped().data(), 1, size, file);
 				std::fclose(file);
 			}
@@ -3412,7 +3413,7 @@ bool TextureCache::DebugPassSample(uint64_t address, uint32_t want_width, uint32
 		}
 		if (!thumb.empty()) {
 			const auto path = fmt::format("{}_{}x{}.f32", thumb_path, cols, rows);
-			if (std::FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
+			if (std::FILE* file = Libs::Graphics::DumpIo::Open(path, "wb"); file != nullptr) {
 				std::fwrite(thumb.data(), sizeof(float), thumb.size(), file);
 				std::fclose(file);
 			}
@@ -3455,7 +3456,7 @@ bool TextureCache::DebugDumpOne(ImageId found, uint64_t address, const std::stri
 	                              static_cast<uint32_t>(format), bytes);
 	m_scheduler.DeferOperation([buffer, size, path] {
 		buffer->Invalidate(0, size);
-		if (std::FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
+		if (std::FILE* file = Libs::Graphics::DumpIo::Open(path, "wb"); file != nullptr) {
 			std::fwrite(buffer->Mapped().data(), 1, size, file);
 			std::fclose(file);
 		}

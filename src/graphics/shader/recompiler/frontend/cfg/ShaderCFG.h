@@ -100,6 +100,8 @@ struct Graph {
 	uint32_t                                entry_block   = UINT32_MAX;
 	bool                                    irreducible   = false;
 	bool                                    unsupported   = false;
+	bool                                    has_bvh       = false; // the program has BVH intersection instructions
+	bool                                    cfg_words     = true;  // KYTY_CFG_ONLY / _DENY allow the CFG words here
 	FailureKind                             failure_kind  = FailureKind::None;
 	uint32_t                                failure_block = UINT32_MAX;
 	std::string                             unsupported_reason;

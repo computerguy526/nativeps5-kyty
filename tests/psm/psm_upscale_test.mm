@@ -5,11 +5,14 @@
 // psm-flags: -framework MetalFX
 #include "graphics/host_gpu/renderer/sharpenLogic.h"
 #include "graphics/psm/psm_scaler.h"
+#include "graphics/psm/psm_scaler_memo.h"
 #include "graphics/psm/psm_upscale_logic.h"
 #include "psm_test.h"
 
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -47,11 +50,25 @@ void BlitEnd(id<MTLBlitCommandEncoder> e) { End(e); }
 void ComputeBegin(id<MTLComputeCommandEncoder> e) { Begin(e); }
 void ComputeEnd(id<MTLComputeCommandEncoder> e) { End(e); }
 
+// NPS5_PSM_SCALER_PREWARM=1 with NPS5_PSM_SCALER_MEMO=<file> (the second run of this binary): the memo names the first
+// temporal scaler temporal_settles_on_the_picture asks for, so that one is made ahead and taken; every other is made in
+// its call as without the switch.
+bool PrewarmRun() {
+	const char* on = std::getenv("NPS5_PSM_SCALER_PREWARM");
+	const char* at = std::getenv("NPS5_PSM_SCALER_MEMO");
+	return on != nullptr && on[0] == '1' && at != nullptr && at[0] != 0;
+}
+ScalerMemo::Key FirstTemporalKey() {
+	return {1, MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, MTLPixelFormatRG16Float, MTLPixelFormatRGBA16Float,
+	        480, 270, 960, 540, 0, 0};
+}
+
 bool Ready() {
 	if (PsmTest::Device() == nil) {
 		return false;
 	}
 	if (g_all == nil) {
+		if (PrewarmRun()) (void)ScalerMemo::Save(std::getenv("NPS5_PSM_SCALER_MEMO"), FirstTemporalKey());
 		g_all = [PsmTest::Device() newFence];
 		Scaler::Init(PsmTest::Device(), {BlitBegin, BlitEnd, ComputeBegin, ComputeEnd});
 	}
@@ -218,6 +235,7 @@ PSM_TEST(temporal_settles_on_the_picture) {
 		PsmTest::Skipped() = true;
 		return;
 	}
+	const auto taken_before = Scaler::GetStats().prewarm_taken;
 	for (const bool r32: {false, true}) {
 		id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn), out = Make(MTLPixelFormatRGBA16Float, 960, 540, Stored);
 		id<MTLTexture> depth = Make(r32 ? MTLPixelFormatR32Float : MTLPixelFormatDepth32Float, 480, 270, Drawn);
@@ -247,6 +265,60 @@ PSM_TEST(temporal_settles_on_the_picture) {
 		PSM_CHECK(after.temporal - before.temporal == 8);
 		PSM_CHECK(after.resets - before.resets == 1); // the first frame of a scaler only
 		PSM_CHECK(after.bytes > before.bytes);        // it is counted
+		// The memo's scaler (the first) was taken ready-made and gives the same picture (the checks above); the second
+		// (another depth format) was made here, and the memo now names it.
+		PSM_CHECK(after.prewarm_taken - taken_before == (PrewarmRun() ? 1u : 0u));
+		if (PrewarmRun()) {
+			ScalerMemo::Key now {};
+			PSM_CHECK(ScalerMemo::Load(std::getenv("NPS5_PSM_SCALER_MEMO"), now));
+			PSM_CHECK((now == FirstTemporalKey()) == !r32);
+		}
+	}
+}
+
+// NPS5_PSM_MFX_DIRECT: a target with ShaderWrite takes MetalFX's output itself (no scratch, no copy); a target as psm
+// makes it (RenderTarget|ShaderRead) gets it through the copy. The same bits either way, frame after frame.
+PSM_TEST(temporal_into_the_target_itself_is_the_same_picture) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 480, 270, Drawn);
+	id<MTLTexture> depth = Make(MTLPixelFormatDepth32Float, 480, 270, Drawn);
+	id<MTLTexture> motion = Make(MTLPixelFormatRG16Float, 480, 270, Drawn);
+	id<MTLTexture> out[2] = {Make(MTLPixelFormatRGBA16Float, 960, 540, Drawn),
+	                         Make(MTLPixelFormatRGBA16Float, 960, 540, Drawn | MTLTextureUsageShaderWrite)};
+	std::vector<std::vector<float>> got[2];
+	for (int arm = 0; arm < 2; arm++) {
+		for (int frame = 0; frame < 4; frame++) {
+			__block bool ok = false;
+			id<MTLTexture> o = out[arm];
+			PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+				Upload(cb, in, Gradient(480, 270, 480 - frame * 16, 270));
+				Still(cb, depth, motion);
+				Scaler::TemporalJob job;
+				job.color = in;
+				job.depth = depth;
+				job.motion = motion;
+				job.output = o;
+				job.in_w = 480;
+				job.in_h = 270;
+				job.jitter[0] = frame % 2 == 0 ? 0.25f : -0.25f;
+				job.jitter[1] = frame % 2 == 0 ? -0.25f : 0.25f;
+				job.mv_scale[0] = -480;
+				job.mv_scale[1] = -270;
+				job.depth_reversed = true;
+				job.reset = frame == 0;
+				ok = Scaler::Temporal(cb, job);
+			});
+			PSM_CHECK(ok);
+			got[arm].push_back(ReadBack(o));
+		}
+	}
+	for (int frame = 0; frame < 4; frame++) {
+		const auto& a = got[0][frame];
+		const auto& b = got[1][frame];
+		PSM_CHECK(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 	}
 }
 
@@ -279,6 +351,39 @@ PSM_TEST(temporal_reads_only_the_content_of_a_larger_texture) {
 		PSM_CHECK(Error(ReadBack(out), 960, 540) < 0.03);
 		PSM_CHECK(Scaler::GetStats().sharpened - before.sharpened == (sharpen > 0.0f ? 4u : 0u));
 	}
+}
+
+// The game's dynamic resolution goes up to the output's size and down again: one scaler, whose history stays.
+PSM_TEST(temporal_goes_on_at_the_outputs_size) {
+	if (!Ready() || !Scaler::SupportsTemporal()) {
+		PsmTest::Skipped() = true;
+		return;
+	}
+	id<MTLTexture> in = Make(MTLPixelFormatRGBA16Float, 720, 405, Drawn), out = Make(MTLPixelFormatRGBA16Float, 720, 405, Stored);
+	id<MTLTexture> depth = Make(MTLPixelFormatR32Float, 720, 405, Drawn), motion = Make(MTLPixelFormatRG16Float, 720, 405, Drawn);
+	const auto     before = Scaler::GetStats();
+	for (int frame = 0; frame < 8; frame++) {
+		const uint32_t w = frame % 2 == 0 ? 640u : 720u, h = frame % 2 == 0 ? 360u : 405u;
+		__block bool   ok = false;
+		PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+			Upload(cb, in, Gradient(720, 405, w, h));
+			Still(cb, depth, motion);
+			Scaler::TemporalJob job;
+			job.color = in;
+			job.depth = depth;
+			job.motion = motion;
+			job.output = out;
+			job.in_w = w;
+			job.in_h = h;
+			job.content = true;
+			ok = Scaler::Temporal(cb, job);
+		});
+		PSM_CHECK(ok);
+	}
+	const auto after = Scaler::GetStats();
+	PSM_CHECK(after.temporal - before.temporal == 8);
+	PSM_CHECK(after.resets - before.resets == 1);
+	PSM_CHECK(Error(ReadBack(out), 720, 405) < 0.03);
 }
 
 PSM_TEST(sharpen_is_the_shipped_kernel) {
@@ -485,6 +590,99 @@ PSM_TEST(the_history_starts_again_at_a_gap_or_a_size) {
 	PSM_CHECK(h.Observe(f));
 }
 
+PSM_TEST(the_screen_is_found_by_the_pictures_size) {
+	using Upscale::PictureImage;
+	Upscale::FullSize f;
+	uint32_t          w = 0, h = 0;
+	const PictureImage images[] = {{1, 1, true}, {3840, 2160, true}, {2432, 1368, false}, {2432, 1368, true}};
+	PSM_CHECK(!f.Waiting() && f.Pick(images, 3840, 2160) == -1 && !f.Full(1280, 720, 2432, 1368, w, h));
+	f.Drawn(2432, 1368);
+	PSM_CHECK(f.Waiting() && !f.Full(1280, 720, 2432, 1368, w, h));
+	PSM_EQ(f.Pick(images, 3840, 2160), 3);
+	PSM_EQ(f.Pick({images, 3}, 3840, 2160), -1); // (not a scene's colours)
+	PSM_EQ(f.Pick(images, 2432, 1368), -1);      // an effect
+	PSM_EQ(f.Pick(images, 4096, 2160), -1);      // another shape
+	PSM_EQ(f.Pick(images, 1280, 720), -1);
+	f.Found(3840, 2160);
+	PSM_CHECK(!f.Waiting() && f.Pick(images, 3840, 2160) == -1); // once a frame
+	f.Drawn(2432, 1368);
+	PSM_CHECK(f.Full(1280, 720, 2432, 1368, w, h) && w == 3840 && h == 2160);
+	PSM_CHECK(!f.Full(960, 540, 2432, 1368, w, h)); // four times the input
+	PSM_CHECK(!f.Full(1280, 720, 1920, 1080, w, h));
+	// Frames without that draw: the size is forgotten.
+	for (uint32_t i = 0; i < Upscale::FullSize::MostMissed; i++) f.Drawn(2432, 1368);
+	PSM_CHECK(f.Full(1280, 720, 2432, 1368, w, h));
+	f.Drawn(2432, 1368);
+	PSM_CHECK(!f.Full(1280, 720, 2432, 1368, w, h));
+	f.Found(3840, 2160);
+	f.Drawn(3840, 2160); // a loading screen
+	PSM_CHECK(!f.Full(1280, 720, 3840, 2160, w, h) && f.Pick(images, 3840, 2160) == -1);
+}
+
+PSM_TEST(the_scene_is_moved_by_less_than_half_a_pixel) {
+	Upscale::SceneJitter j;
+	float                move[2] {7, 7};
+	PSM_CHECK(!j.Of(1280, 720, move) && move[0] == 7);
+	double sum[2] {}, least[2] {1, 1}, most[2] {-1, -1};
+	std::vector<std::pair<float, float>> all;
+	for (int i = 0; i < 72; i++) {
+		j.Next(1280, 720, 3840);
+		PSM_CHECK(j.Of(1280, 720, move) && !j.Of(1920, 1080, move));
+		for (int k = 0; k < 2; k++) {
+			sum[k] += static_cast<double>(move[k]);
+			least[k] = std::min(least[k], static_cast<double>(move[k]));
+			most[k]  = std::max(most[k], static_cast<double>(move[k]));
+		}
+		all.emplace_back(move[0], move[1]);
+	}
+	for (int k = 0; k < 2; k++) {
+		PSM_CHECK(least[k] >= -0.5 && least[k] < -0.45 && most[k] < 0.5 && most[k] > 0.45 && std::fabs(sum[k] / 72) < 0.02);
+	}
+	std::sort(all.begin(), all.end());
+	PSM_CHECK(std::adjacent_find(all.begin(), all.end()) == all.end()); // 72 places
+	j.Stop();
+	PSM_CHECK(!j.Of(1280, 720, move));
+	j.Next(1280, 720, 3840); // and once more from the first
+	PSM_CHECK(j.Of(1280, 720, move) && std::find(all.begin(), all.end(), std::pair<float, float> {move[0], move[1]}) != all.end());
+}
+
+// What an effect did to the small picture is on the large one, whose own detail stays; no number becomes the effect's.
+PSM_TEST(the_detail_of_the_large_picture_stays) {
+	if (!Ready()) {
+		return;
+	}
+	constexpr uint32_t W = 24, H = 12, w = 16, h = 8;
+	std::vector<float> large(W * H * 4), small(w * h * 4, 0.5f), changed(w * h * 4, 0.5f);
+	for (uint32_t i = 0; i < W * H; i++) { // a checkerboard around 0.5, which the small one can't show
+		for (uint32_t k = 0; k < 4; k++) large[i * 4 + k] = ((i % W) ^ (i / W)) & 1u ? 0.75f : 0.25f;
+	}
+	for (uint32_t i = 0; i < w * h; i++) changed[i * 4] = 1.5f; // the effect: one more in red
+	large[(5 * W + 7) * 4 + 1] = std::numeric_limits<float>::infinity();
+	Scaler::DetailJob job;
+	job.detail  = Make(MTLPixelFormatRGBA16Float, W, H, Sampled);
+	job.small   = Make(MTLPixelFormatRGBA16Float, w, h, Sampled);
+	job.changed = Make(MTLPixelFormatRGBA16Float, w, h, Sampled);
+	job.output  = Make(MTLPixelFormatRGBA16Float, W, H, Stored);
+	__block bool ok = false;
+	(void)PsmTest::Run(^(id<MTLCommandBuffer> cb) {
+		Upload(cb, job.detail, large);
+		Upload(cb, job.small, small);
+		Upload(cb, job.changed, changed);
+		ok = Scaler::Detail(cb, job);
+	});
+	PSM_CHECK(ok);
+	const auto out   = ReadBack(job.output);
+	uint32_t   wrong = 0;
+	for (uint32_t i = 0; i < W * H; i++) {
+		const bool  inf = i == 5 * W + 7;
+		const float d   = ((i % W) ^ (i / W)) & 1u ? 0.75f : 0.25f;
+		wrong += std::fabs(out[i * 4] - (d + 1.0f)) > 0.01f || std::fabs(out[i * 4 + 1] - (inf ? 0.5f : d)) > 0.01f ? 1 : 0;
+	}
+	PSM_EQ(wrong, 0u);
+	Scaler::DetailJob bad;
+	PSM_CHECK(!Scaler::Detail(nil, bad));
+}
+
 PSM_TEST(the_accumulate_pass_of_fsr3_is_replaced) {
 	Upscale::UeAdapter a(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr3"}, {"KYTY_METALFX_JITTER_SIGN", "-1"},
 	                            {"KYTY_METALFX_DEPTH_REVERSED", "1"}}));
@@ -575,6 +773,64 @@ PSM_TEST(roles_name_the_images_under_dynamic_resolution) {
 	// Last frame's images are not this frame's.
 	Upscale::UeJob job;
 	PSM_CHECK(a.OnDispatch(0xb2, 13, &f, outputs, job) == UeAction::Run);
+}
+
+// A level was black: its upscaler's last pass wrote the picture into a second image as well, which the frame goes on with.
+// What the second one is may change from frame to frame.
+PSM_TEST(a_pass_that_writes_its_picture_twice) {
+	using MetalFx::SecondOutput;
+	using MetalFx::SecondOutputOf;
+	PSM_CHECK(SecondOutputOf(true, 1440, 810, 92, 1440, 810, 92) == SecondOutput::Copy);
+	PSM_CHECK(SecondOutputOf(true, 4, 4, 70, 1440, 810, 92) == SecondOutput::None); // the stand-in
+	PSM_CHECK(SecondOutputOf(true, 16, 16, 92, 1440, 810, 92) == SecondOutput::None);
+	PSM_CHECK(SecondOutputOf(false, 1440, 810, 92, 1440, 810, 92) == SecondOutput::None); // only read
+	PSM_CHECK(SecondOutputOf(true, 0, 0, 0, 1440, 810, 92) == SecondOutput::None);
+	PSM_CHECK(SecondOutputOf(true, 1440, 810, 115, 1440, 810, 92) == SecondOutput::Own); // another format
+	PSM_CHECK(SecondOutputOf(true, 1920, 1080, 92, 1440, 810, 92) == SecondOutput::Own); // another size
+	PSM_CHECK(SecondOutputOf(true, 1440, 16, 92, 1440, 810, 92) == SecondOutput::Own);
+
+	Upscale::UeAdapter a(Words({{"KYTY_METALFX", "temporal"}, {"KYTY_METALFX_UE", "fsr30"}, {"KYTY_METALFX_MV_SIGN", "-1"},
+	                            {"KYTY_METALFX_UE_ROLES", "color=a1:2,depth=a1:0,motion=a1:1:uv,output=b2:1,keep=a1"}}));
+	MetalFx::Fsr3Frame f;
+	f.in_w = 1280, f.in_h = 720, f.max_w = f.out_w = 1440, f.max_h = f.out_h = 810;
+	f.mv_scale[0] = f.mv_scale[1] = 1.0f;
+	f.has_prev_jitter             = false;
+	const std::vector<UeImage> inputs {{1, 1440, 810, ImageClass::R32F}, {2, 1440, 810, ImageClass::RG16F}, {3, 1440, 810, ImageClass::HdrColor}};
+	const UeImage history {5, 1440, 810, ImageClass::HdrColor, 115, true}, output {7, 1440, 810, ImageClass::HdrColor, 92, true};
+	const UeImage second {9, 1440, 810, ImageClass::HdrColor, 92, true}, dummy {8, 4, 4, ImageClass::Color, 70, true};
+	const UeImage larger {10, 1920, 1080, ImageClass::HdrColor, 92, true}, other {11, 1440, 810, ImageClass::HdrColor, 115, true};
+	struct Frame {
+		UeAction             before; // what becomes of the passes before the last one
+		std::vector<UeImage> images;
+		UeAction             action;
+		uint64_t             second = 0;
+	};
+	using enum UeAction;
+	std::vector<Frame> frames;
+	for (int i = 0; i < 12; i++) frames.push_back({i < 8 ? Run : Skip, {history, output, i % 2 != 0 ? second : dummy}, Scale, i % 2 != 0 ? 9u : 0u}); // in turns
+	frames.push_back({Skip, {history, output}, Scale});            // nothing behind it
+	frames.push_back({Skip, {history, output, output}, Scale});    // the same image again
+	frames.push_back({Skip, {history, output, UeImage {}}, Scale}); // not bound
+	frames.push_back({Skip, {history, output, larger}, Run});      // the title's own pass writes both
+	frames.push_back({Run, {history, output, other}, Run});        // and from here on all of its passes run
+	frames.push_back({Run, {history, output, second}, Scale, 9});  // the scaler at once again
+	frames.push_back({Run, {history, output, second}, Scale, 9});
+	uint64_t flip   = 0;
+	bool     resets = true; // the history starts again after a frame without the scaler
+	for (const auto& frame: frames) {
+		f.word31 = static_cast<uint32_t>(++flip);
+		Upscale::UeJob job;
+		PSM_CHECK(a.OnDispatch(0xa1, flip, &f, inputs, job) == Run);
+		PSM_CHECK(a.OnDispatch(0xc3, flip, &f, {}, job) == frame.before);
+		PSM_CHECK(a.OnDispatch(0xb2, flip, nullptr, frame.images, job) == frame.action);
+		if (frame.action == Scale) {
+			PSM_EQ(job.output, 7u);
+			PSM_EQ(job.second, frame.second);
+			PSM_EQ(job.reset, resets);
+			a.Done(flip, true);
+		}
+		resets = frame.action != Scale;
+	}
 }
 
 PSM_TEST_MAIN()

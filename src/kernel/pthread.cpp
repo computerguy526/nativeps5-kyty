@@ -9,6 +9,7 @@
 #include "common/gthreadStats.h"
 #include "common/hangWatchdog.h"
 #include "common/hleWaitStats.h"
+#include "common/jobDiag.h"
 #include "common/hostException.h"
 #include "common/liveSwitch.h"
 #include "common/logging/log.h"
@@ -2072,7 +2073,16 @@ int KYTY_SYSV_ABI PthreadMutexLock(PthreadMutex* mutex) {
 
 	EXIT_NOT_IMPLEMENTED(*mutex == nullptr);
 
+	const bool jd_mutex = Common::JobDiag::Enabled() && Common::JobDiag::MutexEventsEnabled();
+	if (jd_mutex) {
+		Common::JobDiag::NoteSlow(Common::JobDiag::Call::MutexLock, Common::JobDiag::Phase::Begin,
+		                          reinterpret_cast<uint64_t>(*mutex), 0, 0, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	}
 	int result = NativeMutexLock(*mutex, nullptr);
+	if (jd_mutex) {
+		Common::JobDiag::NoteSlow(Common::JobDiag::Call::MutexLock, Common::JobDiag::Phase::End,
+		                          reinterpret_cast<uint64_t>(*mutex), 0, result, 0);
+	}
 
 	// LOGF("\tmutex lock: %s, %d\n", (*mutex)->name.c_str(), result);
 
@@ -2154,6 +2164,10 @@ int KYTY_SYSV_ABI PthreadMutexUnlock(PthreadMutex* mutex) {
 
 	int result = NativeMutexUnlock(*mutex);
 
+	if (Common::JobDiag::Enabled() && Common::JobDiag::MutexEventsEnabled()) {
+		Common::JobDiag::NoteSlow(Common::JobDiag::Call::MutexUnlock, Common::JobDiag::Phase::Point,
+		                          reinterpret_cast<uint64_t>(*mutex), 0, result, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	}
 	if (result != 0) {
 		LOGF("\tmutex unlock: %s, %d, thread_id = %d\n", (*mutex)->name.c_str(), result,
 		     Common::Thread::GetThreadIdUnique());
@@ -3044,6 +3058,8 @@ int KYTY_SYSV_ABI PthreadCondBroadcast(PthreadCond* cond) {
 
 	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
 
+	Common::JobDiag::Note(Common::JobDiag::Call::CondBroadcast, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(*cond), (*cond)->waiters.size(), 0, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	std::lock_guard lock((*cond)->m);
 	for (auto* thread: (*cond)->waiters) {
 		thread->cond_sequence++;
@@ -3135,6 +3151,8 @@ int KYTY_SYSV_ABI PthreadCondSignal(PthreadCond* cond) {
 
 	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
 
+	Common::JobDiag::Note(Common::JobDiag::Call::CondSignal, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(*cond), 0, 0, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	std::lock_guard lock((*cond)->m);
 	CondWakeWaiter(*cond, nullptr);
 	return OK;
@@ -3154,6 +3172,8 @@ int KYTY_SYSV_ABI PthreadCondSignalto(PthreadCond* cond, Pthread thread) {
 
 	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
 
+	Common::JobDiag::Note(Common::JobDiag::Call::CondSignal, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(*cond), reinterpret_cast<uint64_t>(thread), 1, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	std::lock_guard lock((*cond)->m);
 	CondWakeWaiter(*cond, thread);
 	return OK;
@@ -3188,6 +3208,9 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 	HangWatchdog::Scope wait("guest-condition", reinterpret_cast<uint64_t>(cond_value),
 	                         reinterpret_cast<uint64_t>(mutex_value));
+	const auto jd_caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::CondTimedwait, Common::JobDiag::Phase::Begin,
+	                      reinterpret_cast<uint64_t>(cond_value), usec, 0, jd_caller);
 	std::unique_lock cond_lock(cond_value->m);
 	auto*            thread          = g_pthread_self;
 	const auto       thread_sequence = thread->cond_sequence;
@@ -3216,6 +3239,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	if (result == OK) {
 		result = lock_result;
 	}
+	Common::JobDiag::Note(Common::JobDiag::Call::CondTimedwait, Common::JobDiag::Phase::End,
+	                      reinterpret_cast<uint64_t>(cond_value), usec, result, jd_caller);
 
 	// LOGF("\tcond timedwait: %s, %d\n", (*cond)->name.c_str(), result);
 
@@ -3261,6 +3286,9 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 
 	HangWatchdog::Scope wait("guest-condition", reinterpret_cast<uint64_t>(cond_value),
 	                         reinterpret_cast<uint64_t>(mutex_value));
+	const auto jd_caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::CondTimedwait, Common::JobDiag::Phase::Begin,
+	                      reinterpret_cast<uint64_t>(cond_value), 0, 0, jd_caller);
 	std::unique_lock cond_lock(cond_value->m);
 	auto*            thread          = g_pthread_self;
 	const auto       thread_sequence = thread->cond_sequence;
@@ -3284,6 +3312,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	if (result == OK) {
 		result = lock_result;
 	}
+	Common::JobDiag::Note(Common::JobDiag::Call::CondTimedwait, Common::JobDiag::Phase::End,
+	                      reinterpret_cast<uint64_t>(cond_value), 0, result, jd_caller);
 
 	switch (result) {
 		case 0: return OK;
@@ -3322,6 +3352,9 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 
 	HangWatchdog::Scope wait("guest-condition", reinterpret_cast<uint64_t>(cond_value),
 	                         reinterpret_cast<uint64_t>(mutex_value));
+	const auto jd_caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::CondWait, Common::JobDiag::Phase::Begin,
+	                      reinterpret_cast<uint64_t>(cond_value), 0, 0, jd_caller);
 	std::unique_lock cond_lock(cond_value->m);
 	auto*            thread          = g_pthread_self;
 	const auto       thread_sequence = thread->cond_sequence;
@@ -3348,6 +3381,8 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	cond_lock.unlock();
 
 	result = NativeMutexLockRecurse(mutex_value, recurse);
+	Common::JobDiag::Note(Common::JobDiag::Call::CondWait, Common::JobDiag::Phase::End,
+	                      reinterpret_cast<uint64_t>(cond_value), 0, result, jd_caller);
 
 	switch (result) {
 		case 0: return OK;
@@ -3568,6 +3603,15 @@ static void* RunThread(void* arg) {
 #endif
 	Common::PlaceCurrentThreadGuest();
 	GThreadStats::MarkGuestThread();
+	// NPS5_CRASH_JOBDIAG / NPS5_THREAD_DELAY_*: sync-event history and a widened start race.
+	Common::JobDiag::NoteThreadName(static_cast<uint32_t>(thread->unique_id), thread->name.c_str());
+	Common::JobDiag::Note(Common::JobDiag::Call::ThreadStart, Common::JobDiag::Phase::Point,
+	                      reinterpret_cast<uint64_t>(thread), reinterpret_cast<uint64_t>(thread->entry),
+	                      0, 0);
+	if (const auto delay_us = Common::JobDiag::ThreadStartDelayUs(thread->name.c_str());
+	    delay_us != 0) {
+		Common::Thread::SleepMicro(delay_us);
+	}
 	LOGF("\tPthread run begin: %s, id = %d, os_thread_id = %" PRIu64 ", entry = 0x%016" PRIx64
 	     ", arg = 0x%016" PRIx64 ", stack_addr = 0x%016" PRIx64 ", stack_size = %" PRIu64 "\n",
 	     thread->name.c_str(), thread->unique_id, os_thread_id,
@@ -3979,6 +4023,7 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 	}
 
 	thread->name = std::string(name);
+	Common::JobDiag::NoteThreadName(static_cast<uint32_t>(thread->unique_id), name);
 
 	return OK;
 }
@@ -4218,7 +4263,12 @@ int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
 	GThreadStats::FpProbe();
 	// usleep(0) returns at once, as FreeBSD's nanosleep does for a zero time, after the pending
 	// signal check a system call return makes (SleepMicroWithSignalPoll).
+	const auto jd_caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::Usleep, Common::JobDiag::Phase::Begin, 0,
+	                      microseconds, 0, jd_caller);
 	SleepMicroWithSignalPoll(microseconds);
+	Common::JobDiag::Note(Common::JobDiag::Call::Usleep, Common::JobDiag::Phase::End, 0,
+	                      microseconds, 0, jd_caller);
 	return OK;
 }
 
@@ -4245,7 +4295,12 @@ int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rm
 	uint64_t nanos =
 	    static_cast<uint64_t>(rqtp->tv_sec) * 1000000000ull + static_cast<uint64_t>(rqtp->tv_nsec);
 
+	const auto jd_caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	Common::JobDiag::Note(Common::JobDiag::Call::Nanosleep, Common::JobDiag::Phase::Begin, 0, nanos,
+	                      0, jd_caller);
 	SleepNanoWithSignalPoll(nanos);
+	Common::JobDiag::Note(Common::JobDiag::Call::Nanosleep, Common::JobDiag::Phase::End, 0, nanos,
+	                      0, jd_caller);
 
 	if (rmtp != nullptr) {
 		rmtp->tv_sec  = 0;

@@ -14,7 +14,7 @@
 //    records runs on the completion runner thread once T completed, in FIFO order. Never early.
 //  - a normal operation (resource retirement) runs on the recording thread, popped by
 //    PopReadyOperations()/PopPendingOperations().
-// Diagnosis switches: NPS5_PSM_SERIAL=1 (every flush waits for the GPU: the CPU never overwrites
+// Diagnosis switches: NPS5_PSM_LEAD_MAX=<n> (psm_lead.h), NPS5_PSM_SERIAL=1 (every flush waits for the GPU: the CPU never overwrites
 // memory the GPU still reads), NPS5_PSM_SYNC_ALL=1 (no overlap of encoders), NPS5_PSM_FENCES=0.
 // All functions: recording (GPU) thread unless noted "any thread".
 
@@ -55,6 +55,7 @@ enum class FlushCause : uint8_t {
 	Wait,
 	Other,
 	Pass, // before a pass, the GPU has little left (psm_flush.h)
+	Dry,  // before a draw, the GPU has nothing left
 	Count
 };
 enum class BarrierKind : uint8_t {
@@ -91,11 +92,13 @@ void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept;
 // What Flush and Wait call first: the calling thread's queued draws are recorded (psm_stage.h).
 void SetDrawDrain(void (*drain)()) noexcept;
 // psm_records, psm_early: told of guest memory that the GPU writes (before what writes it is recorded), of writes of which
-// nobody knows where they go, and of memory that a binding reads. The recording thread. Any of them may be null.
+// nobody knows where they go, of memory that a binding reads, and when a packet's own GPU write has been recorded. The
+// recording thread. Any of them may be null.
 struct MemoryHooks {
 	void (*wrote)(uint64_t address, uint64_t size) = nullptr;
 	void (*wrote_anywhere)()                       = nullptr;
 	void (*reads)(uint64_t address, uint64_t size) = nullptr;
+	void (*packet_wrote)()                         = nullptr;
 };
 void AddMemoryHooks(const MemoryHooks& hooks) noexcept; // two at most
 // Operations deferred behind queued draws: queued() counts the draws the calling thread has queued
@@ -124,6 +127,7 @@ inline void SubmitDone() { (void)Flush(FlushCause::SliceEnd); }
 // frame it waits for. Without it that frame's packets have only been read: a game that takes the frame's memory back
 // then overwrites what the GPU has not read yet, the end of the frame first (what is drawn last, a HUD).
 [[nodiscard]] bool     FrameDoneWaits() noexcept;
+[[nodiscard]] const std::atomic<uint64_t>* CompletedTickWord() noexcept; // what KnownGpuTick reads, to read inline
 [[nodiscard]] uint64_t RecordedTick() noexcept; // recording thread: the tick that ends what is recorded now
 void                   WaitFrameDone(uint64_t tick);
 // A fatal command-buffer error was seen (timeout, page fault...): nothing more is committed.
@@ -154,6 +158,9 @@ void Barrier(BarrierKind kind);
 // the CPU at once when no recorded, uncompleted GPU work touches either range; else on the GPU
 // timeline.
 void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds);
+// A fill psm makes itself (not a guest packet: no metadata or surface rules), always on the GPU timeline behind what is
+// recorded (HtileExpand: the words the depth block would have left). False: the memory is not mapped.
+bool FillOwn(uint64_t dst, uint64_t bytes, uint32_t value);
 // A label-sized fill behind uncompleted GPU work, with CP-visible labels (KYTY_LABEL_MODE=split):
 // recorded on the GPU timeline WITHOUT marking the bytes as GPU-written, so that the command
 // processor's own wait on the label does not drain the GPU (it takes the value from the deferred
@@ -183,6 +190,8 @@ void FlushQueryResults();
 bool OnCpuRead(uint64_t address, uint64_t size);
 // Whether uncompleted GPU work writes the range (no wait; any thread).
 [[nodiscard]] bool GpuWritePending(uint64_t address, uint64_t size) noexcept;
+// The uncompleted tick that last wrote the range on the GPU (known writes only, no pointer stores), 0: none (no wait).
+[[nodiscard]] uint64_t PendingWriteTick(uint64_t address, uint64_t size) noexcept;
 // The binder: a recorded stage stores through guest pointers, to any range until its tick
 // completed. Both functions above then count the read ("ptr <reads>/<ticks>" in the sync line:
 // <ticks> is how many waits it would cost). They treat it as GPU-written only with
@@ -212,6 +221,18 @@ void NoteImageAccess(uint64_t address, bool write); // concurrent compute encode
 // encoded first, which ends the pass: a range or an image of a draw or of another dispatch (NoteGpuRead, NoteGpuWrite,
 // NoteImage, HeldWrites), any other encoder, a commit.
 [[nodiscard]] bool MayHoldDispatch() noexcept; // the one whose resources were resolved last (BeginDispatchRanges)
+// Why a dispatch that came while a pass was open (HoldWanted) was not held, counted on the sync line ("hold-no").
+enum class HoldNo : uint8_t { Plan, Full, Unknown, Indirect, Timed, Pointers, Tick, Busy, Count };
+[[nodiscard]] bool HoldWanted() noexcept; // the word is on and a pass is open
+void               NoteHoldRefused(HoldNo why) noexcept;
+// NPS5_PSM_HOLD_ACROSS=<n> (off; with HOLD_DISPATCH=1): up to n (2..64) dispatches stay held when the next render pass
+// begins, not only inside one: the passes that only a dispatch between them keeps apart run first, the dispatches go
+// into one compute encoder when something touches what they use (or n are held). The pass begins without them when its
+// attachments (HeldClearOfPass) are nothing that a held dispatch reads or writes: the image itself, or the guest memory
+// of it. Doubt keeps the old flush at the pass begin.
+[[nodiscard]] uint32_t HoldAcross() noexcept; // 0: off
+[[nodiscard]] bool     HeldClearOf(const void* image, uint64_t address, uint64_t bytes) noexcept;
+void                   NoteHeldAcross() noexcept; // a pass began and the held ones stayed
 [[nodiscard]] bool HoldsDispatches() noexcept;
 [[nodiscard]] bool HeldWrites(uint64_t address, uint64_t size) noexcept;
 // An image the GPU writes is bound (image: its allocation).
@@ -226,6 +247,9 @@ void HoldDispatch(std::function<void(id<MTLComputeCommandEncoder>)> encode);
 // compute stages then wait for its fragment stage; a guest barrier splits the pass).
 void NotePassWritesMemory();
 // A vertex/mesh stage samples images: later passes' vertex stages wait for every earlier pass.
+// NPS5_PSM_WAIT_ORDER=1 (off): the command processor passed a wait on a label whose GPU work has not completed
+// (psm_order.h WaitOrder): the passes that follow wait for everything recorded before them. Any thread.
+void NoteWaitPassedAhead() noexcept;
 void NoteVertexReadsImages();
 // NPS5_PSM_VERTEX_WAIT=1 (off; 2: on and off in turns of 200 presents, to measure it in one run: the
 // sync line's "vertex waits" tells the blocks apart): not all later passes, only a pass whose own vertex stage samples an
@@ -300,16 +324,23 @@ struct Stats {
 	// for: none, an older one, one of the last four.
 	uint64_t loose_encoders = 0, loose_dispatches = 0, loose_none = 0, loose_older = 0, loose_newest = 0;
 	uint64_t dispatches_held = 0; // NPS5_PSM_HOLD_DISPATCH
+	uint64_t held_across = 0, hold_no[8] {}; // pass begins that kept held dispatches (HOLD_ACROSS); refusals by HoldNo
 	uint64_t progress_waits = 0, progress_ns = 0; // WaitProgress: a queue of the game's that can do nothing but wait
+	uint64_t run_ons = 0; // ... another could, and did (NPS5_PSM_RUN_ON)
 };
 // Totals since start; the logger takes differences.
 [[nodiscard]] Stats GetStats() noexcept;
 void                NoteFlushHeld() noexcept;
+void                NoteRunOn() noexcept;
 // NPS5_PSM_CP_TRACE=<present> (a diagnostic): in the three frames (NPS5_PSM_CP_TRACE_FRAMES) from that one on (0: from the start), a line for every slice of a queue, wait
 // that fails or passes, flush, commit, finished command buffer and submission: who waits for what. In memory, then logged.
 [[nodiscard]] bool     TraceOn() noexcept;
 void                   Trace(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void                   NoteFlip() noexcept; // recording thread: the open tick holds a flip
+// NPS5_PSM_EOP_CBTIME (psm_eop_clock.mm): called by each command buffer's completed handler with its tick and
+// GPUStartTime/GPUEndTime, before the tick counts as complete. nullptr (default): nothing is called.
+using CompletionTimes = void (*)(uint64_t tick, double gpu_start, double gpu_end) noexcept;
+void SetCompletionTimes(CompletionTimes hook) noexcept;
 [[nodiscard]] uint64_t FlipTick() noexcept; // the last tick with one
 // NPS5_PSM_FLIP_NOW=1 (off): what a flush may hold back (psm_flush.h) is neither the tick that tells the game of a
 // flip nor one that a thread of the game waits for. A held one is committed with the next frame's work in it, and
@@ -324,6 +355,7 @@ void BoundFrames();
 [[nodiscard]] FlushQuestion FlushState() noexcept;
 // The thread that records, before it resolves anything of a draw that will open another pass.
 void CommitBeforePass();
+void CommitDry();
 // "waits cpuread=1/0.2ms ... | flushes ... | barriers ..." of the difference to the previous call.
 // Returns the number of characters written (NUL-terminated).
 int FormatStats(char* out, int size);

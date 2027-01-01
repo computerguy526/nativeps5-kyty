@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <bit>
 #include <cinttypes>
 #include <cmath>
@@ -159,8 +160,13 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
 	                              program.bindings.dispatch_thread_dword != user_data_dwords)) ||
 	    (has_call_state && (program.stage != ShaderType::Compute ||
 	                        program.bindings.call_state_dword != call_state_start)) ||
+	    (program.bindings.call_target_dwords != 0 &&
+	     (program.stage != ShaderType::Compute ||
+	      program.bindings.call_target_dword !=
+	          call_state_start + (has_call_state ? IR::BindingLayout::CallStateDwords : 0u))) ||
 	    program.bindings.memory_offset_dword !=
-	        call_state_start + (has_call_state ? IR::BindingLayout::CallStateDwords : 0u) ||
+	        call_state_start + (has_call_state ? IR::BindingLayout::CallStateDwords : 0u) +
+	            program.bindings.call_target_dwords ||
 	    program.bindings.memory_offset_count != program.info.buffers.size() ||
 	    program.bindings.mip_stats_count != (mip_stats ? program.info.images.size() : 0u) ||
 	    has_shader_data_storage != (shader_data_dwords != 0 && !program.bindings.UsesPushData()) ||
@@ -325,6 +331,38 @@ void NoteClusteredProgram(const IR::Program& program) {
 
 } // namespace
 
+bool HasWritableFlatGlobal(const IR::Program& program) {
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (IR::AddressOpcodeInfoOf(inst.GetOpcode()).access != IR::AddressAccess::Write) {
+				continue;
+			}
+			const auto memory_index = inst.Flags<IR::MemoryFlags>().index;
+			if (memory_index >= program.memory_info.size() ||
+			    program.memory_info[memory_index].kind != IR::ResourceKind::Scratch) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+namespace {
+std::atomic_int g_refuse_flat_writes {-1}; // -1: not read yet
+} // namespace
+
+bool RefuseFlatWritesOn() {
+	int on = g_refuse_flat_writes.load(std::memory_order_relaxed);
+	if (on < 0) {
+		const char* value = std::getenv("KYTY_REFUSE_FLAT_WRITES");
+		on = value != nullptr && value[0] == '1' ? 1 : 0;
+		g_refuse_flat_writes.store(on, std::memory_order_relaxed);
+	}
+	return on != 0;
+}
+
+void SetRefuseFlatWrites(bool on) { g_refuse_flat_writes.store(on ? 1 : 0, std::memory_order_relaxed); }
+
 uint64_t LdsSlotVerdicts(uint32_t verdict) {
 	return verdict < g_lds_slot_verdicts.size()
 	           ? g_lds_slot_verdicts[verdict].load(std::memory_order_relaxed)
@@ -382,7 +420,8 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
 						Fail(program, "scratch operation has no per-thread storage");
 					}
 					requirements.function_scratch = true;
-				} else if (address_access == IR::AddressAccess::Write) {
+				} else if (address_access == IR::AddressAccess::Write &&
+				           !GetCodegenOptions().global_stores) {
 					Fail(program, "writable FLAT/GLOBAL addresses require GPU ownership tracking");
 				} else {
 					// Descriptor stores can alias coherent physical-address loads.
@@ -871,6 +910,9 @@ HostShaderClock RealtimeClockScale(double timestamp_period_ns, bool exact) {
 	return clock;
 }
 
+static std::vector<uint32_t> EmitProgramOnce(const IR::Program& program, ShaderStageInputInfo input_info,
+                                      bool mip_stats_records, bool bda_read_call);
+
 std::vector<uint32_t> EmitProgram(const IR::Program& program,
                                   ShaderStageInputInfo input_info, bool mip_stats_records) {
 	using namespace Emitter;
@@ -884,8 +926,23 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
 	if (IR::ValidationEnabled()) {
 		IR::ValidateProgram(program, true);
 	}
+	auto words = EmitProgramOnce(program, input_info, mip_stats_records, false);
+	// KYTY_BDA_READ_CALL: a huge module is emitted again with its plain guarded guest-pointer reads as
+	// calls (bda_read_dword); every smaller one stays the first emission, byte for byte.
+	if (GetCodegenOptions().bda_read_call && program.info.uses_dma &&
+	    words.size() >= GetCodegenOptions().bda_read_call_words) {
+		words = EmitProgramOnce(program, input_info, mip_stats_records, true);
+	}
+	return words;
+}
+
+static std::vector<uint32_t> EmitProgramOnce(const IR::Program& program, ShaderStageInputInfo input_info,
+                                      bool mip_stats_records, bool bda_read_call) {
+	using namespace Emitter;
+
 	EmitterState state(program, input_info);
 	state.mip_stats_records = mip_stats_records;
+	state.bda_read_call     = bda_read_call;
 	// KYTY_LANE_LOCAL: a proven lane-local wave64 program runs one guest lane per invocation.
 	state.lane_count =
 	    program.lane_local ? 1u : ShaderLanesPerInvocation(program.stage, program.wave_size, input_info);

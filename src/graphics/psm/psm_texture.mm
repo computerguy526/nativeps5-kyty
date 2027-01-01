@@ -1,4 +1,9 @@
+#include "graphics/psm/psm_alpha_view.h"
+#include "graphics/psm/psm_optime.h"
+#include "graphics/psm/psm_texlife.h"
 #include "graphics/psm/psm_texture.h"
+#include "graphics/psm/psm_publish_log.h"
+#include "keel/stall.h"
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
@@ -8,20 +13,32 @@
 #include "graphics/psm/psm_dump.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memgov.h"
+#include "graphics/psm/psm_mem_growth.h"
+#include "graphics/psm/psm_tex_reuse.h"
 #include "hybrid/footprintGovernor.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/psm/psm_texture_limits.h"
+#include "graphics/psm/psm_metarules.h"
+#include "graphics/psm/psm_surflog.h"
+#include "graphics/psm/psm_cover.h"
+#include "graphics/psm/psm_addrindex.h"
+#include "graphics/psm/psm_publish_linear.h"
 #include "graphics/host_gpu/renderer/image/residentTrim.h"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <string>
 #include <cstring>
 #include <dlfcn.h>
 #include <deque>
+#include <map>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <time.h>
@@ -42,6 +59,11 @@ constexpr uint64_t ChunkBytes      = 16ull << 20u; // staging buffer
 constexpr uint64_t SnapshotBytes   = 4ull << 20u;  // re-uploads up to here take the guest bytes at once
 constexpr uint64_t SmallStaging    = 1ull << 20u;  // up to here it comes from psmmem's upload ring
 constexpr uint64_t StagingLimit    = 128ull << 20u; // more waits for earlier uploads (level loads)
+// NPS5_PSM_STAGING_LIMIT_MB=<n> (default 128): a level's first frame uploads ~280 MiB of textures at once; at 128 the
+// recording threads stop two or three times in that frame until the GPU has finished earlier uploads (the long frame's
+// critical path once the scaler and the windows are made ahead). A higher limit lets the frame be recorded without
+// waiting; the extra chunks are idle a frame later and freed by the frame-end trim (staging_keep).
+std::atomic<uint64_t> g_staging_limit {StagingLimit};
 constexpr uint64_t FlushBytes      = 32ull << 20u; // staging bytes of one upload command buffer
 constexpr uint64_t BlockStripBytes = 8ull << 20u;  // CopyBlocks
 constexpr uint32_t TargetQuiet     = 3;           // frames without a GPU write before guest bytes count again
@@ -53,7 +75,8 @@ struct View {
 	uint32_t       type   = 0;
 	uint16_t       level = 0, levels = 1, slice = 0, slices = 1;
 	SwizzleInfo    swizzle;
-	id<MTLTexture> texture = nil;
+	id<MTLTexture> texture   = nil;
+	uint64_t       use_frame = 0, use_tick = 0;
 };
 
 // A texture a surface was renamed away from, kept for the next rename (no allocation, no residency
@@ -66,6 +89,7 @@ struct Spare {
 
 struct Surface {
 	uint64_t          uid = 0;
+	uint64_t          plan_gen = 0; // NPS5_PSM_BIND_PLAN: moves with what a T# of `address` resolves to (MovedAt)
 	TextureLayoutDesc layout;
 	uint64_t          address = 0;
 	uint64_t          size    = 0; // guest bytes
@@ -88,9 +112,17 @@ struct Surface {
 	std::vector<View> views;
 	std::vector<Spare> spares;
 
+	// NPS5_PSM_TARGET_REWRITTEN: the page counters of its memory when it had been idle a while (use_frame of that moment).
+	std::vector<uint64_t> idle_pages;
+	std::vector<uint64_t> armed_pages; // NPS5_PSM_TARGET_REUPLOAD_LOG: the page counters at the frame's first GPU write
+	uint64_t              idle_pages_use = 0;
 	bool     has_content = false; // uploaded or written
 	bool     gpu_written = false; // the texture is newer than guest memory
 	bool     memory_newer = false; // a buffer write covered all of its guest bytes since (a memory clear)
+	uint64_t proven_take  = 0;     // NPS5_PSM_PROVEN_FILL_TAKES_IMAGES: frame + 1 of the take not uploaded yet (log)
+	bool     proven_clear = false; // =2: at its next use, cleared with proven_word in order instead of read from memory
+	uint32_t proven_word  = 0;
+	uint64_t proven_logged = 0;    // frame + 1 of its last take line (one per image per 300 frames)
 	uint64_t write_serial = 0;    // order of the GPU writes over all surfaces
 	uint64_t write_mark   = 0;    // Sync::ImageWriteMark of the last one
 	uint64_t write_frame  = 0;
@@ -110,6 +142,7 @@ struct Surface {
 	uint64_t mirror_uid    = 0;
 	uint64_t mirror_serial = 0;
 	uint64_t published     = 0; // the write_serial whose texels are in guest memory (PublishTarget)
+	uint8_t  dropped_kind = 0; // DropOverwritten took its texture and nothing used it since: 1 all drawn over, 2 reached from outside
 	uint64_t meta = 0; // where a T# of it that has compression keeps the compression data (DCC); 0: none
 	bool     meta_alpha_msb = false;
 	std::shared_ptr<const DetilePlan> plan;
@@ -188,7 +221,14 @@ struct State {
 	std::unordered_map<uint64_t, id<MTLTexture>>                        nulls;
 	uint64_t registry_epoch = 1;
 	uint64_t next_id = 1, next_serial = 1, next_write = 1, next_acquire = 1;
+	// NPS5_PSM_BIND_PLAN (psm_bindplan.h): generations per address (MovedAt), surfaces dropped.
+	std::unordered_map<uint64_t, uint64_t> plan_addresses;
+	uint64_t                               plan_counter = 0, plan_drops = 0, plan_moves = 0;
 	uint64_t frame = 1;
+	// Surfaces that stopped counting a buffer write over them (memory_newer cleared) other than by a
+	// new write serial; with next_id, next_write, registry_epoch and frame: MemoryNoteEpoch.
+	uint64_t note_epoch = 1;
+	uint64_t note_changes = 0; // what NoteMemoryWritten changed (MemoryNoteChanges)
 
 	// uploads
 	std::vector<Pending>  pending;
@@ -221,6 +261,10 @@ struct State {
 	// Every surface with .target (rebuilt when registry_epoch moves): overlap tests.
 	std::vector<Surface*> targets;
 	uint64_t              targets_epoch = 0;
+	// The same by address (NPS5_PSM_TARGET_INDEX, psm_addrindex.h), rebuilt with them.
+	AddrIndex::Index<Surface*> targets_index;
+	uint64_t                   targets_index_epoch = 0;
+	uint64_t                   index_checked = 0, index_wrong = 0;
 
 	TextureStats stats;
 	// What buffer writes covered last, by address (NoteMemoryWritten): the first use of a target over it
@@ -242,7 +286,16 @@ struct State {
 	// Read-only textures no one looked up for a while leave (TextureFrameEnd).
 	uint64_t     idle_ns = 0, stale_ns = 0;
 	uint64_t     target_idle_ns = 0; // a target none of whose memory is its own any more
+	uint64_t     target_snap_ns = 0; // NPS5_PSM_TARGET_REWRITTEN: idle this long, its pages are counted
+	bool         target_rewritten = false;
+	bool         grow_keeps = false;   // NPS5_PSM_GROW_KEEPS_WRITTEN
+	uint64_t     target_idle_frames = 0; // NPS5_PSM_TARGET_IDLE_FRAMES: a dead target leaves after this many frames unused (0: by time only)
+	bool         target_reached   = false; // NPS5_PSM_TARGET_REACHED: an idle target a newer one was drawn into from outside leaves
 	bool         govern = false;       // NPS5_PSM_GOVERN: the footprint governor's factor scales the caches
+	TexReuse::Config reuse;            // NPS5_PSM_TEX_COMPARE_NONDEPTH / TEX_ADDR_CAP / VIEW_CAP (all default off)
+	uint64_t     compare_nondepth_lookups = 0; // ResolveSurface calls with use.depth_compare && !w.format.depth
+	uint64_t     addr_cap_evictions       = 0;
+	uint64_t     view_cap_evictions       = 0;
 	std::atomic<uint32_t> forced_permille {0}; // tests: a factor in place of the governor's
 	std::deque<std::pair<uint64_t, uint64_t>> times; // (frame, time), once in 16 frames
 	struct Kept { // the guest bytes of a surface with a kept_hash
@@ -253,6 +306,77 @@ struct State {
 State& G() {
 	static auto* state = new State;
 	return *state;
+}
+
+// NPS5_PSM_COVER_SLACK (psm_cover.h).
+uint32_t CoverSlack() {
+	static const uint32_t slack = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_COVER_SLACK", 1000), 0, 4000));
+	return slack;
+}
+
+// NPS5_PSM_PUBLISH_LOG (psm_publish_log.h).
+bool PublishLogOn() {
+	static const bool on = PublishLog::Parse(std::getenv("NPS5_PSM_PUBLISH_LOG")).on;
+	return on;
+}
+uint64_t PublishLogLimit() {
+	static const uint64_t limit = PublishLog::Parse(std::getenv("NPS5_PSM_PUBLISH_LOG")).limit;
+	return limit;
+}
+
+// NPS5_PSM_SURF_LOG (psm_surflog.h).
+SurfLog::Window& SurfWindow() {
+	static SurfLog::Window w = [] {
+		SurfLog::Window v;
+		v.Init(std::getenv("NPS5_PSM_SURF_LOG"), std::getenv("NPS5_PSM_SURF_LOG_AT"), EnvInt("NPS5_PSM_SURF_LOG_FRAMES", 6));
+		return v;
+	}();
+	return w;
+}
+unsigned long long SurfPresent() {
+	return static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed));
+}
+void SurfLine(const char* what, const Surface& s) {
+	PSM_LOG("surf p%llu f%llu %s: #%llu 0x%llx+0x%llx %ux%ux%u pf %u fmt %u tile %u%s%s%s%s%s wf %llu uf %llu acq %llu ws %llu meta %llx",
+	        SurfPresent(), (unsigned long long)G().frame, what, (unsigned long long)s.uid, (unsigned long long)s.address,
+	        (unsigned long long)s.size, s.layout.width, s.layout.height, s.layout.volume ? s.layout.depth : s.layout.layers,
+	        s.pixel_format, uint32_t(s.layout.format), uint32_t(s.layout.tile), s.target ? " target" : " read-only",
+	        s.gpu_written ? " gpu" : "", s.has_content ? " content" : " empty", s.memory_newer ? " memnewer" : "",
+	        s.texture == nil ? " notex" : "", (unsigned long long)s.write_frame, (unsigned long long)s.use_frame,
+	        (unsigned long long)s.acquired, (unsigned long long)s.write_serial, (unsigned long long)s.meta);
+}
+// NPS5_PSM_SURF_LOG_DIM=<w>x<h> (off; diagnosis): a line for each frame's first GPU write and for each upload of the
+// images of that extent, 600 lines at most: who filled an image, and when, without knowing its address.
+bool SurfDim(const Surface& s) {
+	static const auto dim = [] {
+		std::pair<uint32_t, uint32_t> d {0, 0};
+		if (const char* w = std::getenv("NPS5_PSM_SURF_LOG_DIM"); w != nullptr) {
+			char* end = nullptr;
+			d.first   = static_cast<uint32_t>(std::strtoul(w, &end, 10));
+			d.second  = *end == 'x' ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)) : 0;
+		}
+		return d;
+	}();
+	static int           left = 600;
+	static const int64_t from = EnvInt("NPS5_PSM_SURF_LOG_DIM_AT", 0); // the first frame
+	if (dim.first == 0 || s.layout.width != dim.first || s.layout.height != dim.second || left <= 0 ||
+	    static_cast<int64_t>(G().frame) < from) {
+		return false;
+	}
+	left--;
+	return true;
+}
+void SurfAll(const char* what, uint64_t address, uint64_t size) {
+	for (const auto& [base, list]: G().surfaces) {
+		for (const auto& p: list) {
+			// Live ones (used in the last 4 frames) and ones with a pending upload decision; the rest is history.
+			if (p->address < address + size && address < p->address + p->size && p->use_frame + 4u >= G().frame) {
+				const bool whole = address <= p->address && address + size >= p->address + p->size;
+				SurfLine(whole ? "  over (whole)" : "  over (part)", *p);
+			}
+		}
+	}
+	SurfLogMeta(what, address, size);
 }
 
 // --- textures ------------------------------------------------------------------------------------
@@ -300,12 +424,31 @@ bool MakeTexture(Surface& s, MTLTextureUsage usage) {
 	d.sampleCount         = s.samples;
 	d.storageMode         = MTLStorageModePrivate;
 	d.usage               = usage;
+	if (TargetLimits()) {
+		// Metal asserts (aborts the process) on a descriptor over its limits: refuse it instead.
+		if (const char* why = TextureLimits::Beyond(static_cast<uint32_t>(d.width), static_cast<uint32_t>(d.height),
+		                                            static_cast<uint32_t>(d.depth), static_cast<uint32_t>(d.arrayLength),
+		                                            static_cast<uint32_t>(d.mipmapLevelCount), s.layout.volume);
+		    why != nullptr) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				PSM_LOG("texture refused (%s): 0x%llx %lux%lux%lu layers %lu levels %lu", why,
+				        (unsigned long long)s.address, (unsigned long)d.width, (unsigned long)d.height,
+				        (unsigned long)d.depth, (unsigned long)d.arrayLength, (unsigned long)d.mipmapLevelCount);
+			}
+			Unsupported("texture beyond Metal limits");
+			return false;
+		}
+	}
+	OpTime::Scope  op(OpTime::Op::TextureNew);
 	id<MTLTexture> texture = [g.device newTextureWithDescriptor:d];
 	if (texture == nil) {
 		Unsupported("texture allocation failed");
 		return false;
 	}
+	op.Bytes(texture.allocatedSize);
 	Memory::AddResident(texture);
+	TexLife::Track(texture, false); // NPS5_PSM_TEXLIFE (off: nothing)
 	s.texture       = texture;
 	s.usage         = usage;
 	s.texture_bytes = texture.allocatedSize;
@@ -336,6 +479,7 @@ void DropTexture(Surface& s) {
 	if (s.texture == nil) {
 		return;
 	}
+	NoteTargetDropped(s.texture); // NPS5_PSM_DEADRT
 	// psmmem keeps the allocation until the recorded tick completed. Views hold their parent.
 	Memory::RemoveResident(s.texture);
 	std::vector<View> views;
@@ -351,11 +495,44 @@ void DropTexture(Surface& s) {
 	s.serial  = g.next_serial++;
 }
 
+// What a T# of `address` resolves to may have changed: the surfaces there and the address get a new
+// generation (NPS5_PSM_BIND_PLAN). Every registry_epoch move names its address here.
+bool g_plan_track_test = false; // TexturePlanTrackAddresses (recording thread)
+bool PlanTracksAddresses() noexcept {
+	static const bool word = EnvInt("NPS5_PSM_BIND_PLAN", 0) != 0; // (psm_bind.mm BindPlanMode reads the same word)
+	return word || g_plan_track_test;
+}
+
+void MovedAt(uint64_t address) {
+	auto& g = G();
+	const auto gen = ++g.plan_counter;
+	g.plan_moves++;
+	if (PlanTracksAddresses()) {
+		g.plan_addresses[address] = gen;
+	}
+	if (const auto it = g.surfaces.find(address); it != g.surfaces.end()) {
+		for (auto& p: it->second) {
+			p->plan_gen = gen;
+		}
+	}
+}
+
+// The surface is no longer newer than guest memory.
+void ClearWritten(Surface& s) {
+	if (s.gpu_written) {
+		MovedAt(s.address);
+	}
+	s.gpu_written = false;
+}
+
 void DropSurface(std::vector<std::unique_ptr<Surface>>& list, size_t index) {
 	auto& g = G();
+	const auto address = list[index]->address;
 	DropTexture(*list[index]);
 	list.erase(list.begin() + static_cast<ptrdiff_t>(index));
 	g.registry_epoch++;
+	g.plan_drops++; // plans hold Surface pointers
+	MovedAt(address);
 	g.entries.clear(); // they hold Surface pointers
 	g.entries_cleared++;
 }
@@ -466,7 +643,7 @@ Chunk* TakeChunk(uint64_t bytes) {
 			best->busy->store(true, std::memory_order_release);
 			return best;
 		}
-		if (total + want > StagingLimit) {
+		if (total + want > g_staging_limit.load(std::memory_order_relaxed)) {
 			// Idle ones are too small for this: freed. Otherwise the oldest upload is waited for.
 			if (std::erase_if(g.chunks, [](const Chunk& c) {
 				    return !c.busy->load(std::memory_order_acquire);
@@ -476,7 +653,10 @@ Chunk* TakeChunk(uint64_t bytes) {
 			if (!g.sent.empty()) {
 				const auto sent = g.sent.front();
 				g.sent.pop_front();
-				[sent.cb waitUntilCompleted];
+				{
+					Keel::Stall::Scope stall(Keel::Stall::Site::Staging);
+					[sent.cb waitUntilCompleted];
+				}
 				sent.busy->store(false, std::memory_order_release);
 				g.stats.staging_waits++;
 				continue;
@@ -484,7 +664,11 @@ Chunk* TakeChunk(uint64_t bytes) {
 		}
 		Chunk c;
 		c.size   = want;
-		c.buffer = [g.device newBufferWithLength:want options:MTLResourceStorageModePrivate];
+		{
+			OpTime::Scope op(OpTime::Op::StagingNew);
+			op.Bytes(want);
+			c.buffer = [g.device newBufferWithLength:want options:MTLResourceStorageModePrivate];
+		}
 		if (c.buffer == nil) {
 			return nullptr;
 		}
@@ -533,6 +717,8 @@ void EncodeBlitsOf(id<MTLBlitCommandEncoder> encoder, const Pending& p, id<MTLBu
 // buffer's event value.
 void FlushPending(bool signal) {
 	auto& g = G();
+	OpTime::Scope op(OpTime::Op::UploadFlush);
+	op.Bytes(g.pending_staging);
 	id<MTLCommandBuffer> cb = [g.queue commandBuffer];
 	cb.label                = @"psm uploads";
 	if (g.order_next != 0) {
@@ -900,6 +1086,7 @@ void Upload(Surface& s) {
 
 void Rename(Surface& s) {
 	auto& g = G();
+	NoteTargetRead(s.texture); // NPS5_PSM_DEADRT: it may come back as a spare
 	Spare old {s.texture, std::move(s.views), s.serial, s.use_tick};
 	s.views.clear();
 	s.texture = nil;
@@ -919,9 +1106,13 @@ void Rename(Surface& s) {
 }
 
 bool CopyFromMirror(Surface& s);
+uint32_t MirrorLayers(const Surface& s);
 
 // NPS5_PSM_TEX_LOG=<lines>: guest bytes uploaded again, from present NPS5_PSM_TEX_LOG_AT (600) on.
 void LogUpload(const Surface& s, const char* why) {
+	if (SurfWindow().Hits(s.address, s.size) || SurfDim(s)) [[unlikely]] {
+		SurfLine((std::string("upload, ") + why).c_str(), s);
+	}
 	static int64_t       left = EnvInt("NPS5_PSM_TEX_LOG", 0);
 	static const int64_t at   = EnvInt("NPS5_PSM_TEX_LOG_AT", 600);
 	// NPS5_PSM_TEX_LOG_TARGETS=1: only of images the GPU can write and of ones with compression, the first three of each.
@@ -958,23 +1149,105 @@ uint64_t GuestHash(const Surface& s) {
 	return XXH3_64bits(bytes.data(), bytes.size()) | 1u;
 }
 
+// NPS5_PSM_TARGET_REUPLOAD_LOG=<first frame> (off; diagnosis): a line when an image the GPU wrote is read from guest
+// memory again: how many of its pages a store reached since that write, which, and the bytes there. 300 lines.
+int64_t ReuploadLogFrom() {
+	static const int64_t from = EnvInt("NPS5_PSM_TARGET_REUPLOAD_LOG", 0);
+	return from;
+}
+void LogReupload(const Surface& s, const char* why) {
+	static int left = 300;
+	if (ReuploadLogFrom() <= 0 || static_cast<int64_t>(G().frame) < ReuploadLogFrom() || !s.gpu_written || !s.target || left <= 0) {
+		return;
+	}
+	left--;
+	std::vector<uint64_t> now;
+	Memory::PageVersions(s.address, s.size, now);
+	size_t changed = 0, first = SIZE_MAX, last = 0, unwatched = 0;
+	const bool known = now.size() == s.armed_pages.size();
+	for (size_t i = 0; i < now.size(); i++) {
+		unwatched += now[i] == 0 ? 1 : 0;
+		if (known && now[i] != s.armed_pages[i]) {
+			changed++;
+			first = std::min(first, i);
+			last  = i;
+		}
+	}
+	uint32_t at0[4] {}, atc[4] {};
+	(void)Memory::Read(s.address, at0, sizeof(at0));
+	const uint64_t page = now.empty() ? 0 : (s.size + now.size() - 1) / now.size();
+	if (changed != 0) (void)Memory::Read(s.address + first * page, atc, sizeof(atc));
+	SurfLine((std::string("REUPLOAD of a GPU-written image, ") + why).c_str(), s);
+	PSM_LOG("reupload #%llu: pages %zu changed %zu%s first %zu last %zu unwatched %zu | bytes at 0: %08x %08x %08x %08x | at first changed: %08x %08x %08x %08x",
+	        (unsigned long long)s.uid, now.size(), changed, known ? "" : " (no snapshot)", first == SIZE_MAX ? 0 : first, last, unwatched,
+	        at0[0], at0[1], at0[2], at0[3], atc[0], atc[1], atc[2], atc[3]);
+}
+
 // Brings the texture up to date with guest memory.
 void EnsureCurrent(Surface& s) {
 	auto& g = G();
 	if (s.texture == nil) {
 		return;
 	}
-	if (s.mirror_uid != 0 && CopyFromMirror(s)) {
-		return;
+	if (s.mirror_uid != 0) {
+		// A target with fewer layers than this array (NPS5_PSM_BLOCK_VIEWS=2): the other layers are guest memory's, read
+		// once before the target's blocks go over the first ones (a new texture's texels can hold anything).
+		if (!s.has_content && MirrorLayers(s) < s.layout.layers) {
+			s.stamp   = Memory::Stamp(s.address, s.size);
+			s.version = Memory::Version(s.address, s.live);
+			LogUpload(s, "new, under a target with its first layers");
+			ClearWritten(s);
+			Upload(s);
+			s.mirror_serial = 0;
+		}
+		if (CopyFromMirror(s)) {
+			return;
+		}
+	}
+	if (s.memory_newer && s.proven_clear) {
+		s.proven_clear = false;
+		if (ClearWithFillWord(s.texture, s.address, s.proven_word)) {
+			s.memory_newer = false;
+			G().note_epoch++;
+			s.proven_take  = 0;
+			s.has_content  = true;
+			s.gpu_written  = true;
+			s.write_serial = g.next_write++;
+			s.write_frame  = g.frame;
+			static uint32_t cleared = 0;
+			if (cleared++ < 64) {
+				PSM_LOG("proven fill cleared #%u f%llu: image #%llu 0x%llx %ux%u pf %u word %08x (in order)", cleared,
+				        (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address,
+				        s.layout.width, s.layout.height, s.pixel_format, s.proven_word);
+			}
+			return;
+		}
+		// The format cannot take the word: the bytes, after the work that writes them.
+		if (g.may_commit) {
+			(void)Memory::ResolveOrdered(s.address, s.live);
+		}
 	}
 	if (s.memory_newer) {
 		s.memory_newer = false;
+		G().note_epoch++;
 		if (!SurfaceFillPending(s.address)) { // psm_target clears it at its next pass instead
 			s.stamp       = Memory::Stamp(s.address, s.size);
 			s.version     = Memory::Version(s.address, s.size);
-			s.gpu_written = false;
+			LogReupload(s, "a buffer write covered it");
+			ClearWritten(s);
 			g.stats.memory_uploads++;
 			LogUpload(s, "a buffer write covered it");
+			if (s.proven_take != 0) { // ordering probe: does the upload wait for the fill's recorded GPU write?
+				static uint32_t probes = 0;
+				if (s.proven_logged == s.proven_take && probes < 4000) {
+					probes++;
+					PSM_LOG("proven upload #%u f%llu: image #%llu 0x%llx %ux%u pf %u, gpu write tick %llu (0 = reads memory now)%s",
+					        probes, (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address,
+					        s.layout.width, s.layout.height, s.pixel_format,
+					        (unsigned long long)Memory::GpuWriteTick(s.address, s.live), s.uploaded ? " rewrite" : "");
+				}
+				s.proven_take = 0;
+			}
 			Upload(s);
 			return;
 		}
@@ -1025,8 +1298,9 @@ void EnsureCurrent(Surface& s) {
 			return;
 		}
 	}
+	LogReupload(s, "its guest bytes changed");
 	LogUpload(s, s.has_content ? "its guest bytes changed" : "new");
-	s.gpu_written = false;
+	ClearWritten(s);
 	Upload(s);
 }
 
@@ -1070,12 +1344,14 @@ Surface* NewSurface(const TextureLayoutDesc& layout, uint64_t address, uint32_t 
 	auto* raw = s.get();
 	g.surfaces[address].push_back(std::move(s));
 	g.registry_epoch++;
+	MovedAt(address);
 	return raw;
 }
 
 // A copy of every level and slice both hold, in the main command buffer.
 void CopyTexture(id<MTLTexture> from, id<MTLTexture> to) {
 	EndPass(EndReason::Blit);
+	NoteTargetRead(from);
 	id<MTLBlitCommandEncoder> blit   = BlitEncoder();
 	const auto                levels = std::min(from.mipmapLevelCount, to.mipmapLevelCount);
 	const auto                slices = std::min(from.arrayLength, to.arrayLength);
@@ -1097,6 +1373,7 @@ void CopyReinterpret(const Surface& from, Surface& to) {
 	if (from.texture == nil || to.texture == nil) {
 		return;
 	}
+	NoteTargetRead(from.texture);
 	const uint32_t width  = std::min(from.layout.width, to.layout.width);
 	const uint32_t height = std::min(from.layout.height, to.layout.height);
 	const uint64_t row    = uint64_t {width} * from.bytes;
@@ -1143,6 +1420,7 @@ void CopyBlocks(const Surface& from, Surface& to) {
 	if (from.texture == nil || to.texture == nil) {
 		return;
 	}
+	NoteTargetRead(from.texture);
 	const uint32_t block  = to.block;
 	const uint32_t width  = std::min(from.layout.width, (to.layout.width + block - 1) / block);
 	const uint32_t height = std::min(from.layout.height, (to.layout.height + block - 1) / block);
@@ -1198,6 +1476,7 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 	auto&          g       = G();
 	id<MTLTexture> old     = s.texture;
 	const bool     content = s.has_content;
+	const uint64_t size_before = s.size;
 	s.layout.layers        = std::max(s.layout.layers, layers);
 	s.layout.levels        = std::max(s.layout.levels, levels);
 	s.layout.layout_levels = std::max(s.layout.layout_levels, s.layout.levels);
@@ -1216,15 +1495,41 @@ bool Recreate(Surface& s, MTLTextureUsage usage, uint32_t layers, uint32_t level
 	}
 	if (content) {
 		EndPass(EndReason::Blit);
+		NoteTargetRead(old); // NPS5_PSM_DEADRT: copied into the new one below
 	}
 	DropTexture(s);
 	if (!MakeTexture(s, usage)) {
 		return false;
 	}
+	// NPS5_PSM_GROW_KEEPS_WRITTEN. Without it the bigger range is "not watched yet" and its version is the smaller one's:
+	// once the image has been quiet for TargetQuiet frames all of it is read from guest memory, which never got what the
+	// GPU drew, and the drawn layers are lost with the rest. With it the new part is read from memory now (the upload
+	// comes first, the copy of the drawn part goes over it), and the watch starts again over the whole range.
+	const bool grown = g.grow_keeps && content && s.gpu_written && s.target && s.samples == 1 && s.first == 0 && s.size > size_before;
+	if (grown) {
+		Upload(s);
+	}
 	if (content) {
 		CopyTexture(old, s.texture);
 	}
+	if (grown) {
+		s.stamp     = Memory::Stamp(s.address, s.size);
+		s.version   = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
+		s.epoch     = Memory::Epoch();
+		s.kept_hash = 0;
+		if (!s.armed_pages.empty()) Memory::PageVersions(s.address, s.size, s.armed_pages);
+		g.stats.grown_kept++;
+		static uint32_t lines = 0;
+		if (lines < 32) {
+			lines++;
+			PSM_LOG("grow-keeps #%u f%llu: image #%llu 0x%llx %ux%ux%u l%u pf %u grew 0x%llx -> 0x%llx: the GPU's texels kept, the new part from memory",
+			        lines, (unsigned long long)g.frame, (unsigned long long)s.uid, (unsigned long long)s.address, s.layout.width,
+			        s.layout.height, s.layout.layers, s.layout.levels, s.pixel_format, (unsigned long long)size_before,
+			        (unsigned long long)s.size);
+		}
+	}
 	g.registry_epoch++;
+	MovedAt(s.address);
 	return true;
 }
 
@@ -1237,20 +1542,26 @@ std::vector<std::unique_ptr<Surface>>* SurfacesAt(uint64_t address) {
 // A live target whose rows of blocks a T# of another extent shares (the same pitch): its texels are
 // where the T# says. A block-compressed T#: one whose texels are the T#'s blocks (the game made
 // them on the GPU: virtual-texture pages; NPS5_PSM_BLOCK_VIEWS=1, off until a game ran with it). nullptr: none
-// (other memory layout: the memory was only reused).
+// (other memory layout: the memory was only reused). NPS5_PSM_BLOCK_VIEWS=2: also a target that has only the first
+// slices of a block-compressed array so far (TextureLimits::BlockViewOf).
+int BlockViewMode() {
+	static const auto mode = static_cast<int>(EnvInt("NPS5_PSM_BLOCK_VIEWS", 0));
+	return mode;
+}
+
 Surface* FindMirror(const Wanted& w) {
-	static const bool block_views = EnvBool("NPS5_PSM_BLOCK_VIEWS", false);
-	const uint32_t    block       = w.format.block;
-	const auto*       list        = SurfacesAt(w.address);
+	const int      block_views = BlockViewMode();
+	const uint32_t block       = w.format.block;
+	const auto*    list        = SurfacesAt(w.address);
 	if (list == nullptr || w.samples != 1 || w.layout.volume || w.layout.layout_levels != 1 ||
-	    (block != 1 && !block_views)) {
+	    (block != 1 && block_views <= 0)) {
 		return nullptr;
 	}
 	const auto same_rows = [&](const Surface& s) {
 		if (block != 1) {
-			return s.block == 1 && s.layout.width == (w.layout.width + block - 1) / block &&
-			       s.layout.height == (w.layout.height + block - 1) / block &&
-			       s.layout.layers == w.layout.layers;
+			return s.block == 1 &&
+			       TextureLimits::BlockViewOf(block_views, block, w.layout.width, w.layout.height, w.layout.layers, s.layout.width,
+			                                  s.layout.height, s.layout.layers) != TextureLimits::BlockViewLayers::None;
 		}
 		return TileGetTexturePitch(s.layout.format, s.layout.width, s.layout.tile) ==
 		       TileGetTexturePitch(w.layout.format, w.layout.width, w.layout.tile);
@@ -1264,6 +1575,18 @@ Surface* FindMirror(const Wanted& w) {
 		}
 	}
 	return live;
+}
+
+// The layers of the target a surface mirrors (UINT32_MAX: it has none).
+uint32_t MirrorLayers(const Surface& s) {
+	const auto* list = SurfacesAt(s.address);
+	for (size_t i = 0; list != nullptr && i < list->size(); i++) {
+		const auto& live = *(*list)[i];
+		if (live.uid == s.mirror_uid && live.gpu_written && live.texture != nil) {
+			return live.layout.layers;
+		}
+	}
+	return UINT32_MAX;
 }
 
 bool CopyFromMirror(Surface& s) {
@@ -1306,6 +1629,7 @@ void SetFirst(Surface& s, uint32_t first) {
 	}
 	DropContents(s);
 	s.first = first;
+	MovedAt(s.address); // (the views of other T#s of it show other levels)
 	s.plan  = nullptr;
 	s.live  = first != 0 ? std::min(std::max<uint64_t>(PlanOf(s)->guest_bytes, 1), s.size) : s.size;
 }
@@ -1331,14 +1655,50 @@ uint32_t FirstLevel(const Surface& s, const Wanted& w, const ViewUse& use) {
 	return std::min(first, l.levels - 1);
 }
 
+// NPS5_PSM_TEX_ADDR_CAP=<n> (default off): evicts oldest GPU-completed read-only textures at
+// `address` beyond the cap. Never evicts targets, current-frame uses, or in-flight GPU ticks.
+void EvictAddressExcess(uint64_t address) {
+	auto& g = G();
+	if (g.reuse.addr_cap == 0) {
+		return;
+	}
+	auto* list = SurfacesAt(address);
+	if (list == nullptr || list->size() <= g.reuse.addr_cap) {
+		return;
+	}
+	std::vector<TexReuse::AddrSlot> slots;
+	slots.reserve(list->size());
+	for (size_t i = 0; i < list->size(); i++) {
+		const auto& s = *(*list)[i];
+		slots.push_back({i, s.texture != nil, s.target || s.gpu_written, s.dropped_kind != 0,
+		                 s.use_frame, s.use_tick, s.texture_bytes});
+	}
+	std::vector<size_t> evict;
+	if (TexReuse::SelectAddrEvictions(slots, g.reuse.addr_cap, g.frame, Sync::KnownGpuTick(), evict) == 0) {
+		return;
+	}
+	for (const size_t idx: evict) {
+		auto& victim = *(*list)[idx];
+		g.addr_cap_evictions++;
+		g.stats.dropped_stale++;
+		g.stats.dropped_bytes += victim.texture_bytes;
+		DropContents(victim);
+	}
+}
+
 // The surface a T# reads (or, storage, writes).
 // *shared: several GPU-written surfaces could serve it (transient memory used in two formats): the
 // answer is the newest write, so it changes within a frame.
 Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 	auto&    g    = G();
+	if (use.depth_compare && !w.format.depth) [[unlikely]] {
+		g.compare_nondepth_lookups++;
+	}
 	uint32_t live_targets = 0;
 	Surface* best = nullptr;
 	uint64_t best_score = 0;
+	Surface* left = nullptr; // a target that left and would have been the answer
+	uint64_t left_score = 0;
 	if (auto* list = SurfacesAt(w.address); list != nullptr) {
 		for (auto& p: *list) {
 			auto& s = *p;
@@ -1347,6 +1707,23 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 				continue;
 			}
 			const bool exact = ViewCompatible(s.pixel_format, w.format.pixel_format);
+			if (s.dropped_kind != 0 && s.texture == nil) [[unlikely]] {
+				// A target that left (DropOverwritten). A writer makes it anew. For a reader: its score as it stood before
+				// it left, a written target; if that beats every answer there is now, leaving changed what this T# gets.
+				if (use.storage) {
+					if (exact) {
+						g.stats.drop_redrawn[s.dropped_kind - 1]++;
+						s.dropped_kind = 0;
+					}
+				} else if (!TexReuse::DepthCompareMismatch(g.reuse.compare_nondepth, use.depth_compare,
+				                                           w.format.depth, s.is_depth)) {
+					const uint64_t score = 1 + (exact ? 1 : 0) + (s.layout.layout_levels == w.layout.layout_levels ? 2 : 0) + 16 + s.write_serial * 4;
+					if (score > left_score) {
+						left_score = score;
+						left       = &s;
+					}
+				}
+			}
 			// Depth and stencil textures have no view of another format, but hold the same numbers.
 			if (!exact && s.target && !s.is_depth && !s.is_stencil && !s.gpu_written) {
 				continue;
@@ -1363,7 +1740,8 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 			if (use.storage && !exact) {
 				continue;
 			}
-			if (use.depth_compare && !s.is_depth) {
+			if (TexReuse::DepthCompareMismatch(g.reuse.compare_nondepth, use.depth_compare,
+			                                   w.format.depth, s.is_depth)) {
 				continue;
 			}
 			// The newest GPU-written one first, then the exact one.
@@ -1375,6 +1753,18 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 				best       = &s;
 			}
 		}
+	}
+	if (left != nullptr && left_score > best_score) [[unlikely]] {
+		// Counted once: the in-game proof that what leaves is not looked at again.
+		auto& n = g.stats.drop_sampled[left->dropped_kind - 1];
+		if (n < 24) {
+			PSM_LOG("a target that left is looked up again: 0x%llx %ux%ux%u pf %u, %s, last used %llu frames ago, the answer now: %s",
+			        (unsigned long long)left->address, left->layout.width, left->layout.height, left->layout.layers, left->pixel_format,
+			        left->dropped_kind == 2 ? "reached from outside" : "all drawn over", (unsigned long long)(g.frame - left->use_frame),
+			        best == nullptr ? "a new texture of guest memory" : best == left ? "itself, from guest memory" : best->gpu_written ? "an older drawn image" : "a texture of guest memory");
+		}
+		n++;
+		left->dropped_kind = 0;
 	}
 	*shared = live_targets > 1;
 	if (best != nullptr && best->target) {
@@ -1434,6 +1824,7 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 		if (!s.target) {
 			s.target = true;
 			g.registry_epoch++;
+			MovedAt(s.address);
 		}
 		usage |= TargetUsage(s, true);
 		if (use.atomic && (s.pixel_format == MTLPixelFormatR32Uint ||
@@ -1457,10 +1848,17 @@ Surface* ResolveSurface(const Wanted& w, const ViewUse& use, bool* shared) {
 		if (!MakeTexture(s, usage)) {
 			return nullptr;
 		}
+		if (g.reuse.addr_cap != 0 && !s.target && !s.gpu_written) {
+			s.use_frame = g.frame; // protect the newly created surface from immediate eviction
+			EvictAddressExcess(w.address);
+		}
 	} else if ((usage & ~s.usage) != 0 || layers > s.layout.layers || levels > s.layout.levels) {
 		if (!Recreate(s, usage | s.usage, layers, levels)) {
 			return nullptr;
 		}
+	}
+	if (SurfWindow().Hits(best->address, best->size)) [[unlikely]] {
+		SurfLine(use.storage ? "T# lookup, storage" : "T# lookup, sampled", *best);
 	}
 	return best;
 }
@@ -1568,6 +1966,21 @@ bool Decode(const uint32_t* words, const ViewUse& use, Wanted& w) {
 	                    ? l.layers - w.base_layer
 	                    : 1u;
 	w.dst_sel = use.identity || use.storage ? 0xfacu : t.DstSelXYZW();
+	if (!use.identity && !use.storage) {
+		static const bool alpha_red = [] {
+			const bool on = AlphaView::ParseOn(std::getenv("KYTY_ALPHA_VIEW_READS_RED"));
+			if (on) PSM_LOG("texture: KYTY_ALPHA_VIEW_READS_RED: R8 views that select alpha everywhere read red");
+			return on;
+		}();
+		if (const auto sel = AlphaView::DstSel(w.dst_sel, w.format.pixel_format, false, alpha_red); sel != w.dst_sel) [[unlikely]] {
+			if (static int logged = 0; logged < 8) {
+				logged++;
+				PSM_LOG("texture: alpha-only view of an R8 texture reads its channel: addr 0x%010llx",
+				        static_cast<unsigned long long>(t.Base40()));
+			}
+			w.dst_sel = sel;
+		}
+	}
 	if (l.width > 16384 || l.height > 16384 || l.depth > 2048 || l.layers > 2048) {
 		return false;
 	}
@@ -1616,9 +2029,14 @@ id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
 	    v.levels == level_max && v.slice == 0 && v.slices == slice_max && v.swizzle.IsIdentity()) {
 		return s.texture;
 	}
-	for (const auto& o: s.views) {
+	auto& g = G();
+	for (auto& o: s.views) {
 		if (o.type == v.type && o.format == v.format && o.level == v.level && o.levels == v.levels &&
 		    o.slice == v.slice && o.slices == v.slices && o.swizzle == v.swizzle) {
+			if (g.reuse.view_cap != 0) {
+				o.use_frame = g.frame;
+				o.use_tick  = Sync::CurrentTick();
+			}
 			return o.texture;
 		}
 	}
@@ -1633,8 +2051,31 @@ id<MTLTexture> ViewOf(Surface& s, const Wanted& w, const ViewUse& use) {
 		Unsupported("texture view creation failed");
 		return nil;
 	}
-	G().stats.views++;
+	TexLife::Track(v.texture, true); // NPS5_PSM_TEXLIFE (off: nothing)
+	if (g.reuse.view_cap != 0) {
+		v.use_frame = g.frame;
+		v.use_tick  = Sync::CurrentTick();
+	}
+	g.stats.views++;
 	s.views.push_back(v);
+	if (g.reuse.view_cap != 0 && s.views.size() > g.reuse.view_cap) {
+		std::vector<TexReuse::ViewSlot> slots;
+		slots.reserve(s.views.size());
+		for (size_t i = 0; i < s.views.size(); i++) {
+			slots.push_back({i, s.views[i].use_frame, s.views[i].use_tick});
+		}
+		std::vector<size_t> evict_desc;
+		if (TexReuse::SelectViewEvictions(slots, g.reuse.view_cap, g.frame, Sync::KnownGpuTick(), evict_desc) != 0) {
+			for (const size_t idx: evict_desc) {
+				id<MTLTexture> old_view = s.views[idx].texture;
+				Sync::DeferOperation([old_view]() mutable { old_view = nil; });
+				s.views.erase(s.views.begin() + static_cast<ptrdiff_t>(idx));
+				g.view_cap_evictions++;
+			}
+			// Invalidate cached Entry::view raw pointers for this surface (caller reads s.serial next).
+			s.serial = g.next_serial++;
+		}
+	}
 	return v.texture;
 }
 
@@ -1724,6 +2165,7 @@ TextureRef NullRef(const ViewUse& use) {
 	ref.resource_id = ref.texture.gpuResourceID._impl;
 	ref.null        = true;
 	ref.stable      = true;
+	ref.plannable   = true;
 	return ref;
 }
 
@@ -1736,18 +2178,38 @@ struct MayCommit {
 	MayCommit& operator=(const MayCommit&) = delete;
 };
 
+PublishLinear::Collector& LinearWrites() { // NPS5_PSM_PUBLISH_LINEAR
+	static PublishLinear::Collector collector;
+	return collector;
+}
+
+bool LinearOn() {
+	static const bool on = PublishLinear::ParseOn(std::getenv("NPS5_PSM_PUBLISH_LINEAR"));
+	return on;
+}
+
 // The GPU writes the surface in the tick being recorded.
 void NoteWritten(Surface& s) {
 	auto& g        = G();
+	if (LinearOn() && LinearWrites().Collecting()) [[unlikely]] { // NPS5_PSM_PUBLISH_LINEAR
+		(void)LinearWrites().Note({s.address, s.size, static_cast<uint32_t>(s.layout.tile), static_cast<uint32_t>(s.samples),
+		                           s.is_depth || s.is_stencil});
+	}
+	if (s.write_frame != g.frame && (SurfWindow().Hits(s.address, s.size) || SurfDim(s))) [[unlikely]] {
+		SurfLine("written (first this frame)", s);
+	}
 	if (!s.gpu_written) {
 		// A T# of the same memory in another form may now be a copy of it (FindMirror).
 		if (const auto* list = SurfacesAt(s.address); list != nullptr && list->size() > 1) {
 			g.registry_epoch++;
+			MovedAt(s.address);
 		}
 	}
+	(void)NoteImageWritten(s.address, s.size); // (nothing to do without armed surface fills)
 	s.has_content  = true;
 	s.gpu_written  = true;
 	s.memory_newer = false;
+	s.proven_clear = false;
 	s.write_serial = g.next_write++;
 	s.write_mark   = Sync::ImageWriteMark();
 	const auto tick = Sync::CurrentTick();
@@ -1756,6 +2218,7 @@ void NoteWritten(Surface& s) {
 		s.stamp   = Memory::Stamp(s.address, s.size);
 		s.version = Memory::Version(s.address, s.size, Memory::WatchReason::Target);
 		s.kept_hash = 0;
+		if (ReuploadLogFrom() > 0) [[unlikely]] Memory::PageVersions(s.address, s.size, s.armed_pages);
 		if (SharesPages(s)) {
 			s.kept_hash = GuestHash(s);
 			const State::Kept range {s.address, s.address + s.size};
@@ -1956,6 +2419,7 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 		// Nothing has written it: what it shows is this clear (an engine's layer that stays empty).
 		s.target = true;
 		g.registry_epoch++;
+		MovedAt(s.address);
 		if (!Recreate(s, s.usage | TargetUsage(s, false), s.layout.layers, s.layout.levels)) {
 			return NullRef(use);
 		}
@@ -1983,13 +2447,41 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse& use) {
 	ref.texture     = entry->view;
 	ref.resource_id = entry->resource_id;
 	ref.base        = s.texture;
+	if (s.target) {
+		NoteTargetRead(s.texture); // NPS5_PSM_DEADRT (not while a pass attaches it)
+	}
 	ref.version     = entry->serial;
 	ref.target      = s.target;
 	ref.mark        = s.write_mark;
 	ref.first_level = entry->first_level;
 	ref.stable      = !s.target && s.mirror_uid == 0 && !entry->shared;
 	ref.surface     = &s;
+	ref.plannable   = ref.stable && entry->meta == 0 && s.meta == 0;
 	return ref;
+}
+
+TextureMetaFacts TextureMetaOf(const uint32_t* words, const ViewUse& use) {
+	TextureMetaFacts out;
+	if (use.r128) {
+		return out;
+	}
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 32);
+	out.compressed = t.MetaCompress();
+	out.raw_meta   = t.MetaAddr() << 8u;
+	out.meta       = MetaAddressOf(words, use);
+	if (out.raw_meta != 0) {
+		SurfaceMeta meta;
+		meta.kind       = MetaKind::Dcc;
+		meta.address    = out.raw_meta;
+		out.clear_waits = MetaClearPending(meta, 0, 1);
+	}
+	out.fill_waits = SurfaceFillPending(t.Base40());
+	return out;
+}
+
+void LogSurface(const char* what, void* surface) {
+	if (surface != nullptr) SurfLine(what, *static_cast<Surface*>(surface));
 }
 
 void TouchTexture(void* surface) {
@@ -1998,6 +2490,49 @@ void TouchTexture(void* surface) {
 	EnsureCurrent(s);
 	s.use_tick  = Sync::CurrentTick();
 	s.use_frame = G().frame;
+}
+
+uint64_t TexturePlanGlobal() noexcept {
+	const auto& g = G();
+	if (g.strict || g.unmap_flag.load(std::memory_order_relaxed) ||
+	    g.failed_flag.load(std::memory_order_relaxed)) {
+		return 0;
+	}
+	return 1 + (g.plan_drops << 32u) + (Memory::MapGeneration() & 0xffffffffu);
+}
+
+uint64_t TexturePlanSurfaceGen(const void* surface) noexcept {
+	return static_cast<const Surface*>(surface)->plan_gen;
+}
+
+uint64_t TexturePlanAddressGen(uint64_t address) noexcept {
+	const auto& g  = G();
+	const auto  it = g.plan_addresses.find(address);
+	return it != g.plan_addresses.end() ? it->second : 0;
+}
+
+void TexturePlanTrackAddresses(bool on) noexcept {
+	g_plan_track_test = on;
+}
+
+size_t TexturePlanAddressCount() noexcept {
+	return G().plan_addresses.size();
+}
+
+uint64_t TexturePlanTouch(void* surface) {
+	TouchTexture(surface);
+	const auto& s = *static_cast<const Surface*>(surface);
+	return s.texture == nil || s.target || s.mirror_uid != 0 || s.meta != 0 ? 0 : s.serial;
+}
+
+uint64_t TextureAddressOf(const uint32_t* words) noexcept {
+	ShaderTextureResource t {};
+	std::memcpy(t.fields, words, 16);
+	return t.Base40();
+}
+
+TexturePlanCounts GetTexturePlanCounts() noexcept {
+	return {G().plan_moves, G().plan_drops};
 }
 
 uint64_t TextureStamp() noexcept {
@@ -2030,6 +2565,7 @@ id<MTLTexture> AcquireForFill(const uint32_t* words, const ViewUse& use) {
 		if (!s.target || !s.gpu_written) {
 			s.target = true;
 			g.registry_epoch++; // T#s of the address resolve again
+			MovedAt(s.address);
 		}
 		if (s.first != 0) { // a trimmed chain: a target holds every level (AcquireTarget would drop it)
 			SetFirst(s, 0);
@@ -2135,6 +2671,8 @@ TextureRef StandInTexture(const uint32_t* words, const ViewUse& use, const uint3
 		if (m.view == nil) {
 			return ref;
 		}
+		TexLife::Track(m.base, false);
+		if (m.view != m.base) TexLife::Track(m.view, true);
 		Memory::AddResident(m.base);
 		found = &made.emplace_back(m);
 	}
@@ -2312,8 +2850,7 @@ bool FilledInMemory(const Surface& s) {
 	uint64_t written = 0; // MemoryFill::write of the newest, 0: none
 	for (const auto& [address, f]: g.fills) {
 		// As for NoteMemoryWritten: the whole image, and no more than about it.
-		if (address <= s.address && address + f.size >= s.address + s.size - s.size / 16u &&
-		    f.size <= 2u * s.size + 65536u) {
+		if (Cover::Covers(address, f.size, s.address, s.size, CoverSlack())) {
 			written = std::max(written, f.write);
 		}
 	}
@@ -2352,9 +2889,15 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		}
 		s->is_stencil = d.is_stencil;
 	}
+	if (s->dropped_kind != 0) {
+		// Drawn again after it left: by the all-drawn-over rule it would have started afresh anyway (ResolveAlias).
+		g.stats.drop_redrawn[s->dropped_kind - 1]++;
+		s->dropped_kind = 0;
+	}
 	if (!s->target) {
 		s->target = true;
 		g.registry_epoch++;
+		MovedAt(s->address);
 	}
 	SetFirst(*s, 0); // a texture that becomes a target: every level
 	s->acquired = g.next_acquire++;
@@ -2368,14 +2911,19 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 			return nil;
 		}
 	}
+	const char* path = "fresh";
 	if (TakeDepthNumbers(*s)) {
 		// Not fresh: the image's texels.
+		path = "depth numbers";
 	} else if (s->has_content) {
 		EnsureCurrent(*s);
+		path = "kept";
 		if (ResolveAlias(*s) && fresh != nullptr) {
 			*fresh = true;
+			path   = "kept, alias: fresh";
 		}
 	} else if (FilledInMemory(*s)) {
+		path = "filled in memory";
 		// Never drawn to, but its memory was just filled (a compute clear): it starts from that.
 		s->version = Memory::Version(s->address, s->size);
 		g.stats.memory_uploads++;
@@ -2384,8 +2932,12 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 	} else if (fresh != nullptr) {
 		*fresh = true;
 	}
+	if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+		SurfLine((std::string("target taken, ") + path).c_str(), *s);
+	}
 	s->use_tick  = Sync::CurrentTick();
 	s->use_frame = g.frame;
+	NoteTargetRead(s->texture); // NPS5_PSM_DEADRT: a copy, resolve or scaler takes it (nothing when a pass attaches it)
 	if (s->pixel_format != info.pixel_format) {
 		// The sRGB twin of the texture.
 		Wanted w;
@@ -2401,6 +2953,21 @@ id<MTLTexture> AcquireTarget(const SurfaceDesc& d, bool* fresh) {
 		return ViewOf(*s, w, use);
 	}
 	return s->texture;
+}
+
+id<MTLTexture> WidenTarget(const SurfaceDesc& d, MTLTextureUsage usage) {
+	const auto info = TargetInfo(d);
+	if (!info.IsValid() || info.block != 1 || d.address == 0 || d.samples != 1) {
+		return nil;
+	}
+	Surface* s = FindTarget(d, info, TargetLayout(d));
+	if (s == nullptr || s->texture == nil) {
+		return nil;
+	}
+	if ((s->usage & usage) != usage && !Recreate(*s, s->usage | usage, s->layout.layers, s->layout.levels)) {
+		return nil;
+	}
+	return AcquireTarget(d);
 }
 
 void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
@@ -2430,13 +2997,63 @@ void RegisterRenderTarget(const SurfaceDesc& d, id<MTLTexture> texture) {
 		g.stats.textures++;
 		g.stats.texture_bytes += s->texture_bytes;
 		g.registry_epoch++;
+		MovedAt(s->address);
 	}
 	s->target   = true;
 	s->acquired = g.next_acquire++;
 }
 
+void SurfLogDumped() {
+	SurfWindow().Dumped();
+	// NPS5_PSM_DUMP_SURFS=<n> (a diagnostic, 0): with each saved frame, a picture of each of at most n images of at least
+	// 720 texels across that the GPU wrote in that frame (the newest of its address), p<present>_<address>_<pf>.bmp.
+	static const int64_t most = EnvInt("NPS5_PSM_DUMP_SURFS", 0);
+	if (most <= 0) {
+		return;
+	}
+	auto&                 g = G();
+	std::vector<Surface*> list;
+	for (const auto& [address, surfaces]: g.surfaces) {
+		Surface* newest = nullptr;
+		for (const auto& p: surfaces) {
+			if (p->texture != nil && p->gpu_written && p->write_frame + 1u >= g.frame && p->layout.width >= 720 &&
+			    (newest == nullptr || p->write_serial > newest->write_serial)) {
+				newest = p.get();
+			}
+		}
+		if (newest != nullptr) {
+			list.push_back(newest);
+		}
+	}
+	std::sort(list.begin(), list.end(), [](const Surface* a, const Surface* b) { return a->address < b->address; });
+	char name[96];
+	for (size_t i = 0; i < list.size() && static_cast<int64_t>(i) < most; i++) {
+		std::snprintf(name, sizeof(name), "p%llu_%llx_pf%u", SurfPresent(), (unsigned long long)list[i]->address,
+		              list[i]->pixel_format);
+		DumpTexture(list[i]->texture, name);
+	}
+}
+
+bool SurfLogHits(uint64_t address, uint64_t size) {
+	return SurfWindow().Hits(address, size);
+}
+
+uint64_t MemoryNoteEpoch() {
+	const auto& g = G();
+	return g.note_epoch + g.next_id + g.next_write + g.registry_epoch + g.frame;
+}
+
+uint64_t MemoryNoteChanges() {
+	return G().note_changes;
+}
+
 void NoteMemoryWritten(uint64_t address, uint64_t size) {
 	auto& g = G();
+	if (size >= 4096 && SurfWindow().Hits(address, size)) [[unlikely]] {
+		PSM_LOG("surf p%llu f%llu buffer write 0x%llx+0x%llx", SurfPresent(), (unsigned long long)g.frame,
+		        (unsigned long long)address, (unsigned long long)size);
+		SurfAll("buffer write", address, size);
+	}
 	// A buffer write of a kept surface's own bytes (not the binding of a whole heap, which says nothing): they count.
 	for (size_t i = 0; i < g.kept.size();) {
 		const auto [lo, hi] = g.kept[i];
@@ -2451,6 +3068,7 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 		}
 		g.kept[i] = g.kept.back();
 		g.kept.pop_back();
+		g.note_changes++;
 	}
 	if (size < 4096 || !g.memory_over_targets) {
 		return;
@@ -2462,19 +3080,139 @@ void NoteMemoryWritten(uint64_t address, uint64_t size) {
 				g.fills.clear();
 			}
 		}
-		g.fills[address] = {size, g.next_write, g.frame};
-	}
-	for (auto* s: Targets()) {
-		// The whole image (its last blocks may be left out as padding), and no more than about it: the
-		// binding of a whole heap says nothing about what the shader wrote.
-		if (s->gpu_written && s->samples == 1 && address <= s->address &&
-		    address + size >= s->address + s->size - s->size / 16u && size <= 2u * s->size + 65536u) {
-			s->memory_newer = true;
+		auto& fill = g.fills[address];
+		if (fill.size != size || fill.write != g.next_write || fill.frame != g.frame) {
+			fill = {size, g.next_write, g.frame};
+			g.note_changes++;
 		}
 	}
+	// The whole image (its last blocks may be left out as padding), and no more than about it: the
+	// binding of a whole heap says nothing about what the shader wrote.
+	const auto covered = [&](const Surface* s) {
+		return s->gpu_written && s->samples == 1 && Cover::Covers(address, size, s->address, s->size, CoverSlack());
+	};
+	const auto take = [&](Surface* s) {
+		g.note_changes += s->memory_newer ? 0u : 1u;
+		s->memory_newer = true;
+	};
+	static const int index_mode = AddrIndex::ParseMode(std::getenv("NPS5_PSM_TARGET_INDEX"));
+	if (index_mode == 0) [[likely]] {
+		for (auto* s: Targets()) {
+			if (covered(s)) take(s);
+		}
+		return;
+	}
+	const auto& targets = Targets();
+	if (g.targets_index_epoch != g.targets_epoch || g.targets_index.size() != targets.size()) {
+		g.targets_index.Build(targets, [](const Surface* s) { return s->address; });
+		g.targets_index_epoch = g.targets_epoch;
+	}
+	if (index_mode == 1) {
+		g.targets_index.EachIn(address, AddrIndex::End(address, size), [&](Surface* s) {
+			if (covered(s)) take(s);
+		});
+		return;
+	}
+	// 2: the index's answer against the walk's; the walk's is used.
+	static thread_local std::vector<Surface*> walk, indexed;
+	walk.clear();
+	indexed.clear();
+	for (auto* s: targets) {
+		if (covered(s)) walk.push_back(s);
+	}
+	g.targets_index.EachIn(address, AddrIndex::End(address, size), [&](Surface* s) {
+		if (covered(s)) indexed.push_back(s);
+	});
+	std::sort(walk.begin(), walk.end());
+	std::sort(indexed.begin(), indexed.end());
+	g.index_checked++;
+	if (walk != indexed && g.index_wrong++ < 16) {
+		PSM_LOG("target index: WRONG for write 0x%llx+0x%llx: walk %zu targets, index %zu", (unsigned long long)address,
+		        (unsigned long long)size, walk.size(), indexed.size());
+	}
+	if ((g.index_checked & 0xffffu) == 0) {
+		PSM_LOG("target index: %llu writes checked, %llu wrong, %zu targets", (unsigned long long)g.index_checked,
+		        (unsigned long long)g.index_wrong, targets.size());
+	}
+	for (auto* s: walk) take(s);
 }
 
-bool PublishTarget(uint64_t address, uint64_t size) {
+uint32_t NoteProvenFill(uint64_t address, uint64_t size, uint32_t word) {
+	const char* v = std::getenv("NPS5_PSM_PROVEN_FILL_TAKES_IMAGES"); // per fill (rare): the unit test turns it on midway
+	if (v == nullptr || (v[0] != '1' && v[0] != '2') || size == 0) {
+		return 0;
+	}
+	// 1: the image is read from guest memory at its next use (that upload is not ordered after the recorded fill:
+	// first runs, one-time garbage when an effect image's memory first comes into play). 2: it is cleared with the
+	// fill's word at its next use, in encoding order, after the fill (what the hardware leaves there).
+	const bool in_order = v[0] == '2';
+	uint32_t taken = 0;
+	for (auto* s: Targets()) {
+		MetaRules::FillImage image;
+		image.address          = s->address;
+		image.size             = s->size;
+		image.gpu_written      = s->gpu_written;
+		image.single_sample    = s->samples == 1;
+		image.depth_or_stencil = s->is_depth || s->is_stencil;
+		image.written_this_frame = s->write_frame >= G().frame;
+		if (s->memory_newer || !MetaRules::ProvenFillTakes(address, size, image)) {
+			continue;
+		}
+		G().note_changes++; // WRITE_NOTE_ONCE's shadow count: this image takes its memory again
+		s->memory_newer = true;
+		s->proven_clear = in_order;
+		s->proven_word  = word;
+		(void)DropSurfaceFill(s->address); // the memory (or the word) is the one source now
+		taken++;
+		// All game long: one line per image per 300 frames (at most 4000), with the wall time (first walk/jump).
+		static uint32_t logged = 0;
+		s->proven_take = G().frame + 1u;
+		if ((s->proven_logged == 0 || G().frame + 1u >= s->proven_logged + 300u) && logged < 4000) {
+			logged++;
+			s->proven_logged = G().frame + 1u;
+			PSM_LOG("proven fill takes images #%u f%llu t%.1f: fill 0x%llx+0x%llx, image #%llu 0x%llx+0x%llx %ux%u pf %u written f%llu%s",
+			        logged, (unsigned long long)G().frame, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), (unsigned long long)address,
+			        (unsigned long long)size, (unsigned long long)s->uid, (unsigned long long)s->address,
+			        (unsigned long long)s->size, s->layout.width, s->layout.height, s->pixel_format,
+			        (unsigned long long)s->write_frame, s->uploaded ? " uploaded-before" : "");
+		}
+		if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+			SurfLine("memory newer, a proven fill holds it", *s);
+		}
+	}
+	return taken;
+}
+
+bool PublishLinearOn() { return LinearOn(); }
+void BeginLinearWrites() { LinearWrites().Begin(); }
+int  LinearWritesPending() { return LinearWrites().Pending(); }
+void CancelLinearWrites() { LinearWrites().Cancel(); }
+
+uint32_t PublishLinearWrites() {
+	uint32_t published = 0;
+	LinearWrites().Drain([&](uint64_t address, uint64_t size) {
+		if (PublishTarget(address, size, true)) {
+			published++;
+			static uint32_t logged = 0;
+			if (logged++ < 8) {
+				PSM_LOG("linear image 0x%llx +0x%llx a dispatch wrote put into guest memory (NPS5_PSM_PUBLISH_LINEAR)",
+				        (unsigned long long)address, (unsigned long long)size);
+			}
+		}
+	});
+	return published;
+}
+
+bool PublishTarget(uint64_t address, uint64_t size, bool over_cpu) {
+	// NPS5_PSM_SURF_LOG: why an image in the window does not go to guest memory.
+	const auto refused = [&](const char* why, const Surface* s) {
+		if (s != nullptr && SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+			char what[96];
+			std::snprintf(what, sizeof what, "publish refused (%s)", why);
+			SurfLine(what, *s);
+		}
+		return false;
+	};
 	const auto newest = [&]() -> Surface* {
 		auto*    list  = SurfacesAt(address);
 		Surface* found = nullptr;
@@ -2487,24 +3225,31 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 		return found;
 	};
 	auto* s = newest();
-	if (s == nullptr || s->published == s->write_serial || s->texture == nil || s->memory_newer ||
-	    s->samples != 1 || s->block != 1 || s->is_depth || s->is_stencil || s->first != 0 ||
-	    s->transform != UploadTransform::None) {
+	if (s == nullptr) {
 		return false;
+	}
+	if (s->published == s->write_serial) {
+		return refused("already", s);
+	}
+	if (s->texture == nil || s->memory_newer || s->samples != 1 || s->block != 1 || s->is_depth || s->is_stencil ||
+	    s->first != 0 || s->transform != UploadTransform::None) {
+		return refused(s->memory_newer ? "memory newer" : "kind", s);
 	}
 	// The whole image (its last blocks may be left out as padding), as NoteMemoryWritten.
-	if (size < s->size - s->size / 16u || size > 2u * s->size + 65536u) {
-		return false;
+	if (!Cover::SizeFits(size, s->size, CoverSlack())) {
+		return refused("size", s);
 	}
 	// The memory has newer bytes: the CPU's, a buffer write's, or another target's.
-	if (Memory::PeekVersion(s->address, s->size) != s->version) {
-		return false;
+	// (over_cpu, NPS5_PSM_PUBLISH_LINEAR: a GPU write that comes after the CPU's on the GPU timeline wins, as on the
+	// console: a readback the CPU marked with a sentinel after the image was taken is overwritten by the dispatch's texels.)
+	if (!over_cpu && Memory::PeekVersion(s->address, s->size) != s->version) {
+		return refused("version", s);
 	}
 	const auto& targets = Targets();
 	for (const auto* t: targets) {
 		if (t != s && t->gpu_written && t->write_serial > s->write_serial &&
 		    t->address < s->address + s->size && s->address < t->address + t->size) {
-			return false;
+			return refused("newer target over it", s);
 		}
 	}
 	const auto uid = s->uid;
@@ -2537,6 +3282,7 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 	for (auto* t: keep) {
 		t->memory_newer = false;
 	}
+	G().note_epoch++;
 	if (compute != nil) {
 		Sync::BeforeDispatch(compute, true);
 		(void)EncodeTile(compute, *plan, staging.buffer, staging.offset, dst.buffer, dst.offset,
@@ -2553,7 +3299,12 @@ bool PublishTarget(uint64_t address, uint64_t size) {
 	auto& stats  = G().stats;
 	stats.published++;
 	stats.published_bytes += s->size;
-	if (stats.published <= 8) {
+	if (SurfWindow().Hits(s->address, s->size)) [[unlikely]] {
+		SurfLine("published to guest memory (blit queued)", *s);
+	}
+	// NPS5_PSM_PUBLISH_LOG=<n> (default unset = 8; diagnosis): how many publishes are logged (0 = no limit); with the
+	// word set the texture stats line also counts publishes per frame.
+	if (const auto limit = PublishLogLimit(); limit == 0 || stats.published <= limit) {
 		PSM_LOG("drawn image 0x%llx %ux%u pf %u tile %u put into guest memory for a buffer read",
 		        (unsigned long long)s->address, s->layout.width, s->layout.height, s->pixel_format,
 		        uint32_t(s->layout.tile));
@@ -2567,6 +3318,7 @@ void MarkImageWritten(uint64_t address, id<MTLTexture> texture) {
 			if (p->texture == texture) {
 				if (!p->gpu_written) {
 					G().registry_epoch++; // T#s of the address resolve again
+					MovedAt(address);
 				}
 				NoteWritten(*p);
 				return;
@@ -2587,6 +3339,7 @@ void MarkTargetWritten(uint64_t address) {
 	if (best != nullptr) {
 		if (!best->gpu_written) {
 			G().registry_epoch++; // T#s of the address resolve again
+			MovedAt(address);
 		}
 		NoteWritten(*best);
 	}
@@ -2605,6 +3358,20 @@ id<MTLTexture> FindSurface(uint64_t address) {
 	return best != nullptr ? best->texture : nil;
 }
 
+bool TextureNamesMeta(uint64_t address, id<MTLTexture> texture, uint64_t meta) {
+	if (meta == 0 || texture == nil) {
+		return false;
+	}
+	if (auto* list = SurfacesAt(address); list != nullptr) {
+		for (auto& p: *list) {
+			if (p->texture == texture) {
+				return p->meta == meta;
+			}
+		}
+	}
+	return false;
+}
+
 id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
 	Surface* best = nullptr;
 	if (auto* list = SurfacesAt(address); list != nullptr) {
@@ -2616,9 +3383,19 @@ id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
 			}
 		}
 	}
+	if (best != nullptr && SurfWindow().Hits(best->address, best->size)) [[unlikely]] {
+		// NPS5_PSM_SURF_LOG: what a present shows, and every other surface it could have shown.
+		SurfLine("displayed", *best);
+		for (const auto& p: *SurfacesAt(address)) {
+			if (p.get() != best) {
+				SurfLine("  display candidate", *p);
+			}
+		}
+	}
 	if (best == nullptr) {
 		return nil;
 	}
+	NoteTargetRead(best->texture); // NPS5_PSM_DEADRT
 	Wanted w;
 	w.format.pixel_format    = SrgbToLinear(best->pixel_format); // the encoded values
 	w.format.host_to_storage = {};
@@ -2629,27 +3406,11 @@ id<MTLTexture> DisplayView(uint64_t address, bool swap_red_blue) {
 
 // --- samplers ------------------------------------------------------------------------------------
 
-id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
-	auto&                 g = G();
+MTLSamplerDescriptor* SamplerDescriptor(const uint32_t* words, bool point) {
 	ShaderSamplerResource r {};
 	std::memcpy(r.fields, words, sizeof(r.fields));
 	if (point) {
 		r.SetPointFiltering();
-	}
-	struct SamplerKeyHash {
-		size_t operator()(const std::array<uint32_t, 4>& k) const {
-			uint64_t h = 0x9e3779b97f4a7c15ull;
-			for (const auto v: k) {
-				h = (h ^ v) * 0xff51afd7ed558ccdull;
-				h ^= h >> 32u;
-			}
-			return static_cast<size_t>(h);
-		}
-	};
-	static auto* cache = new std::unordered_map<std::array<uint32_t, 4>, id<MTLSamplerState>, SamplerKeyHash>;
-	const std::array<uint32_t, 4> key {r.fields[0], r.fields[1], r.fields[2], r.fields[3]};
-	if (const auto it = cache->find(key); it != cache->end()) {
-		return it->second;
 	}
 	const auto linear = [](uint8_t f) {
 		return f == static_cast<uint8_t>(Prospero::SamplerFilter::kBilinear) ||
@@ -2701,10 +3462,26 @@ id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
 	if (@available(macOS 26.0, *)) {
 		const float bias =
 		    static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f;
-		d.lodBias = std::clamp(bias, -16.0f, 15.999f);
+		// NPS5_PSM_SAMPLER_LOD_BIAS=<mips> (diagnosis, default 0): added to every mipped sampler's bias.
+		static const float more_bias = static_cast<float>(std::clamp<int64_t>(EnvInt("NPS5_PSM_SAMPLER_LOD_BIAS", 0), 0, 8));
+		d.lodBias = std::clamp(bias + (mip != Prospero::SamplerMipFilter::kNone ? more_bias : 0.0f), -16.0f, 15.999f);
 		if (r.DepthCompareFunc() == 0 && (r.FilterMode() == 1 || r.FilterMode() == 2)) {
 			d.reductionMode = r.FilterMode() == 1 ? MTLSamplerReductionModeMinimum
 			                                      : MTLSamplerReductionModeMaximum;
+		}
+	}
+	{
+		// Diagnosis words (default off; the samplers only, no texture residency changes): NPS5_PSM_SAMPLER_MIN_LOD=<n>
+		// no mipped sampler reads a level below n (a texture-bandwidth ceiling test), NPS5_PSM_SAMPLER_MAX_ANISO=<n>
+		// caps the anisotropy.
+		static const int64_t min_lod   = std::clamp<int64_t>(EnvInt("NPS5_PSM_SAMPLER_MIN_LOD", 0), 0, 12);
+		static const int64_t max_aniso = std::clamp<int64_t>(EnvInt("NPS5_PSM_SAMPLER_MAX_ANISO", 0), 0, 16);
+		if (min_lod > 0 && mip != Prospero::SamplerMipFilter::kNone) {
+			d.lodMinClamp = std::max(d.lodMinClamp, static_cast<float>(min_lod));
+			d.lodMaxClamp = std::max(d.lodMaxClamp, d.lodMinClamp);
+		}
+		if (max_aniso > 0) {
+			d.maxAnisotropy = std::min<NSUInteger>(d.maxAnisotropy, static_cast<NSUInteger>(max_aniso));
 		}
 	}
 	if (r.ForceUnormCoords()) {
@@ -2717,6 +3494,32 @@ id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
 		d.lodMaxClamp     = 0.0f;
 		d.compareFunction = MTLCompareFunctionNever;
 	}
+	return d;
+}
+
+id<MTLSamplerState> GetSampler(const uint32_t* words, bool point) {
+	auto&                 g = G();
+	ShaderSamplerResource r {};
+	std::memcpy(r.fields, words, sizeof(r.fields));
+	if (point) {
+		r.SetPointFiltering();
+	}
+	struct SamplerKeyHash {
+		size_t operator()(const std::array<uint32_t, 4>& k) const {
+			uint64_t h = 0x9e3779b97f4a7c15ull;
+			for (const auto v: k) {
+				h = (h ^ v) * 0xff51afd7ed558ccdull;
+				h ^= h >> 32u;
+			}
+			return static_cast<size_t>(h);
+		}
+	};
+	static auto* cache = new std::unordered_map<std::array<uint32_t, 4>, id<MTLSamplerState>, SamplerKeyHash>;
+	const std::array<uint32_t, 4> key {r.fields[0], r.fields[1], r.fields[2], r.fields[3]};
+	if (const auto it = cache->find(key); it != cache->end()) {
+		return it->second;
+	}
+	auto* d = SamplerDescriptor(words, point);
 	id<MTLSamplerState> sampler = [g.device newSamplerStateWithDescriptor:d];
 	if (sampler == nil) {
 		Unsupported("sampler creation failed");
@@ -2752,6 +3555,10 @@ MTLResourceID GetSamplerId(const uint32_t* words, bool point) {
 // --- frames --------------------------------------------------------------------------------------
 
 void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	if (const int64_t mb = EnvInt("NPS5_PSM_STAGING_LIMIT_MB", 0); mb >= 32 && mb <= 4096) {
+		g_staging_limit.store(static_cast<uint64_t>(mb) << 20u, std::memory_order_relaxed);
+		PSM_LOG("textures: staging limit %lld MiB (NPS5_PSM_STAGING_LIMIT_MB)", static_cast<long long>(mb));
+	}
 	auto& g = G();
 	if (g.device != nil) {
 		return;
@@ -2778,6 +3585,22 @@ void TextureInit(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	g.idle_ns     = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_IDLE_S", 10)) * 1'000'000'000u;
 	g.stale_ns    = static_cast<uint64_t>(EnvInt("NPS5_PSM_TEX_STALE_S", 2)) * 1'000'000'000u;
 	g.target_idle_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_S", 10)) * 1'000'000'000u;
+	g.target_snap_ns = static_cast<uint64_t>(EnvInt("NPS5_PSM_TARGET_SNAP_S", 2)) * 1'000'000'000u;
+	g.target_rewritten = EnvBool("NPS5_PSM_TARGET_REWRITTEN", false);
+	// NPS5_PSM_GROW_KEEPS_WRITTEN=1 (off): an image the GPU wrote that gets more layers or levels (a face of a cube drawn
+	// first, the cube bound afterwards) keeps what the GPU drew; only the new part is guest memory's (Recreate).
+	g.grow_keeps = EnvBool("NPS5_PSM_GROW_KEEPS_WRITTEN", false);
+	g.target_reached   = EnvBool("NPS5_PSM_TARGET_REACHED", false);
+	g.target_idle_frames = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_TARGET_IDLE_FRAMES", 0), 0, 100000));
+	g.reuse = TexReuse::FromEnv();
+	if (g.reuse.AnyOn()) {
+		PSM_LOG("textures: reuse compare_nondepth %d, addr_cap %u, view_cap %u",
+		        g.reuse.compare_nondepth ? 1 : 0, g.reuse.addr_cap, g.reuse.view_cap);
+	}
+	if (g.target_idle_frames != 0 || g.target_reached) {
+		PSM_LOG("textures: dead targets leave after %llu frames unused (0: after %llu s), reached from outside %d",
+		        (unsigned long long)g.target_idle_frames, (unsigned long long)(g.target_idle_ns / 1'000'000'000u), g.target_reached ? 1 : 0);
+	}
 	PSM_LOG("textures: trim %d, govern %d, mip skip %u of >= %u px, idle %llu s, stale %llu s", g.trim ? 1 : 0,
 	        g.govern ? 1 : 0, g.mip_skip, g.mip_skip_min, (unsigned long long)(g.idle_ns / 1'000'000'000u),
 	        (unsigned long long)(g.stale_ns / 1'000'000'000u));
@@ -2826,7 +3649,7 @@ void TextureUnmap(uint64_t address, uint64_t size) {
 // activated, so what has been idle for a second goes now.
 static MemGov::Limits CurrentLimits(bool* flush) {
 	auto&                g    = G();
-	const MemGov::Limits base = {g.budget, g.idle_ns, g.stale_ns, 120, 32ull << 20u, 300};
+	const MemGov::Limits base = {g.budget, g.idle_ns, g.stale_ns, 120, 32ull << 20u, 300, g.target_idle_ns, g.target_snap_ns};
 	if (flush != nullptr) {
 		*flush = false;
 	}
@@ -2871,24 +3694,72 @@ static uint64_t OverwrittenBytes(const Surface& s) {
 	return MemGov::CoveredBytes(s.address, s.address + s.size, ranges);
 }
 
+// NPS5_PSM_TARGET_REACHED: a target that was drawn after `s` lies over a part of its memory and reaches out of it (psm_memgov.h
+// ReachedFromOutside): a frame's transient heap put another image across it, so on the console those bytes are that image's and
+// `s` is nobody's any more, although no set of newer targets covers all of it. An image inside `s` (one of its levels or
+// slices, a smaller extent at its address) does not count.
+static bool ReachedFromOutside(const Surface& s) {
+	for (const auto* t: Targets()) {
+		if (t != &s && t->gpu_written && t->write_serial > s.write_serial &&
+		    MemGov::ReachedFromOutside(s.address, s.size, t->address, t->size)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Targets that nothing used since frame `idle`, and over all of whose memory others were drawn: their texels are
 // nobody's any more. A frame's transient heap leaves them behind by the hundred, when it puts its images elsewhere
 // (another scene, another size). The texture goes; the next use is like the first.
 // NPS5_PSM_TARGET_IDLE_S=<seconds> (10; 0: they stay).
-static void DropOverwritten(uint64_t idle) {
+static void DropOverwritten(uint64_t idle, uint64_t snap) {
 	constexpr uint64_t Smallest = 1u << 20u;
 	auto&              g        = G();
+	static std::vector<uint64_t> now_pages;
 	for (auto* s: Targets()) {
-		if (s->texture == nil || !s->gpu_written || s->use_frame >= idle || s->size < Smallest ||
-		    OverwrittenBytes(*s) < s->size) {
+		if (s->texture == nil || !s->gpu_written || s->use_frame >= idle || s->size < Smallest) {
+			if (!s->idle_pages.empty() && s->use_frame != s->idle_pages_use) {
+				s->idle_pages.clear(); // used again: its memory is its own again
+			}
+			continue;
+		}
+		bool dead = OverwrittenBytes(*s) >= s->size;
+		// Also dead (NPS5_PSM_TARGET_REWRITTEN, off): since it went idle, a CPU or buffer store has reached EVERY page of its
+		// memory (the game put other data there). Counted from a snapshot of the page counters taken when it had been idle for
+		// NPS5_PSM_TARGET_SNAP_S seconds and not used since; stores in the first seconds are not seen, so it is late, not early.
+		if (!dead && g.target_rewritten && snap != 0 && !s->idle_pages.empty() && s->idle_pages_use == s->use_frame) {
+			Memory::PageVersions(s->address, s->size, now_pages);
+			dead = MemGov::AllPagesChanged(s->idle_pages, now_pages);
+			if (dead) {
+				g.stats.dropped_rewritten++;
+			}
+		}
+		uint8_t kind = 1;
+		if (!dead && g.target_reached && ReachedFromOutside(*s)) {
+			dead = true;
+			kind = 2;
+			g.stats.dropped_reached++;
+		}
+		if (!dead) {
 			continue;
 		}
 		g.stats.dropped_targets++;
 		g.stats.dropped_target_bytes += s->texture_bytes;
 		DropContents(*s);
-		s->gpu_written  = false;
+		s->dropped_kind = kind;
+		ClearWritten(*s);
 		s->memory_newer = false;
+		g.note_epoch++;
 		s->write_frame  = 0;
+		s->idle_pages.clear();
+	}
+	if (g.target_rewritten && snap != 0) {
+		for (auto* s: Targets()) {
+			if (s->texture != nil && s->gpu_written && s->use_frame < snap && s->size >= Smallest && s->idle_pages.empty()) {
+				Memory::PageVersions(s->address, s->size, s->idle_pages);
+				s->idle_pages_use = s->use_frame;
+			}
+		}
 	}
 }
 
@@ -2898,7 +3769,7 @@ static void DropIdle() {
 	g.times.emplace_back(g.frame, now);
 	bool       flush = false;
 	const auto limit = CurrentLimits(&flush);
-	uint64_t idle = 0, stale = 0, target_idle = 0; // frames used last before these
+	uint64_t idle = 0, stale = 0, target_idle = 0, target_snap = 0; // frames used last before these
 	for (const auto& [frame, time]: g.times) {
 		if (limit.idle_ns != 0 && now - time >= limit.idle_ns) {
 			idle = frame;
@@ -2906,54 +3777,272 @@ static void DropIdle() {
 		if (limit.stale_ns != 0 && now - time >= limit.stale_ns) {
 			stale = frame;
 		}
-		if (g.target_idle_ns != 0 && now - time >= g.target_idle_ns) {
+		if (limit.target_idle_ns != 0 && now - time >= limit.target_idle_ns) {
 			target_idle = frame;
 		}
+		if (limit.target_snap_ns != 0 && now - time >= limit.target_snap_ns) {
+			target_snap = frame;
+		}
 	}
-	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max({g.idle_ns, g.stale_ns, g.target_idle_ns})) {
+	while (g.times.size() > 1 && now - g.times.front().second > 2 * std::max({g.idle_ns, g.stale_ns, g.target_idle_ns, g.target_snap_ns})) {
 		g.times.pop_front();
 	}
-	if (target_idle != 0 && g.trim && (g.frame & 63u) == 0) {
-		DropOverwritten(target_idle);
+	// Looked at every 64 frames; every 16 when the idle time is short (under 5 s: a frame's transient heap re-placed at a low
+	// frame rate leaves hundreds of MB of dead targets behind per second).
+	if (target_idle != 0 && g.trim && ((g.frame & 63u) == 0 || limit.target_idle_ns < 5'000'000'000u)) {
+		DropOverwritten(target_idle, target_snap);
 	}
-	if ((idle == 0 && stale == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
+	if ((idle == 0 && stale == 0 && g.reuse.addr_cap == 0) || !g.trim) { // NPS5_PSM_TEX_TRIM=0: every texture as it was made
 		return;
 	}
+	const uint64_t completed_tick = g.reuse.addr_cap != 0 ? Sync::KnownGpuTick() : 0;
 	for (auto& [address, list]: g.surfaces) {
-		for (auto& p: list) {
-			auto& s = *p;
-			if (s.texture == nil || s.target || s.gpu_written || !s.has_content) {
-				continue;
+		if (idle != 0 || stale != 0) {
+			for (auto& p: list) {
+				auto& s = *p;
+				if (s.texture == nil || s.target || s.gpu_written || !s.has_content) {
+					continue;
+				}
+				if (s.use_frame < idle) {
+					g.stats.dropped_idle++;
+					g.stats.dropped_bytes += s.texture_bytes;
+					DropContents(s);
+				} else if (s.use_frame < stale && s.version != 0 &&
+				           Memory::PeekVersion(s.address, s.live) != s.version) {
+					g.stats.dropped_stale++;
+					g.stats.dropped_bytes += s.texture_bytes;
+					DropContents(s);
+				} else if (g.reuse.addr_cap != 0 && s.mirror_uid != 0) {
+					bool     mirror_alive  = false;
+					uint64_t mirror_serial = 0;
+					for (const auto& q: list) {
+						if (q->uid == s.mirror_uid && q->gpu_written && q->texture != nil) {
+							mirror_alive  = true;
+							mirror_serial = q->write_serial;
+							break;
+						}
+					}
+					if (TexReuse::IsStaleMirror(true, true, s.use_frame, stale, s.use_tick, completed_tick,
+					                            mirror_alive, mirror_serial, s.mirror_serial)) {
+						g.stats.dropped_stale++;
+						g.stats.dropped_bytes += s.texture_bytes;
+						DropContents(s);
+					}
+				}
 			}
-			if (s.use_frame < idle) {
-				g.stats.dropped_idle++;
-				g.stats.dropped_bytes += s.texture_bytes;
-				DropContents(s);
-			} else if (s.use_frame < stale && s.version != 0 &&
-			           Memory::PeekVersion(s.address, s.live) != s.version) {
-				g.stats.dropped_stale++;
-				g.stats.dropped_bytes += s.texture_bytes;
-				DropContents(s);
-			}
+		}
+		if (g.reuse.addr_cap != 0 && list.size() > g.reuse.addr_cap) {
+			EvictAddressExcess(address);
 		}
 	}
 }
 
 void TextureTrimForTest(bool trim) noexcept { G().trim = trim; }
+void TextureStagingLimitForTest(uint64_t bytes) noexcept {
+	g_staging_limit.store(bytes != 0 ? bytes : StagingLimit, std::memory_order_relaxed);
+}
+void TextureTargetRewrittenForTest(bool on) noexcept { G().target_rewritten = on; }
+void TextureGrowKeepsForTest(bool on) noexcept { G().grow_keeps = on; }
+void TextureTargetReachedForTest(bool on) noexcept { G().target_reached = on; }
+void TextureTargetIdleFramesForTest(uint64_t frames) noexcept { G().target_idle_frames = frames; }
+void TextureReuseForTest(bool compare_nondepth, uint32_t addr_cap, uint32_t view_cap) noexcept {
+	G().reuse = {compare_nondepth, addr_cap, view_cap};
+}
 void TextureGovernForTest(bool on, uint32_t permille) noexcept {
 	G().govern = on;
 	G().forced_permille.store(permille, std::memory_order_relaxed);
 }
 
+// NPS5_PSM_TEX_CHECK=<s> (a diagnostic, off): every so many seconds the textures that the last frame used and only the game's
+// CPU fills are compared with the game's memory as it is now: a line for each that differs (its finest level), and a
+// picture of it ($KYTY_DUMP_DIR/stale_<n>_<address>.bmp) in the next frame. One that the game is just writing differs rightly.
+// NPS5_PSM_TEX_CHECK_ALL=1: a line and a picture of every one up to 1,024 wide.
+static void CheckTextures() {
+	static const uint64_t every = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_TEX_CHECK", 0), 0)) * 1000000000ull;
+	if (every == 0) {
+		return;
+	}
+	static const bool     all  = EnvBool("NPS5_PSM_TEX_CHECK_ALL", false);
+	// The first round <s> seconds after the first frame, then one every NPS5_PSM_TEX_CHECK_EVERY seconds (10), each going on
+	// where the last one ended (192 MiB of textures a round).
+	static const uint64_t again = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_TEX_CHECK_EVERY", 10), 1)) * 1000000000ull;
+	static uint64_t       last  = ClockNs();
+	static uint64_t       wait  = every;
+	static uint64_t       from  = 0; // the surface uid the next round starts at
+	static uint32_t       round = 0;
+	struct Found {
+		std::mutex            mutex;
+		std::vector<uint64_t> wrong; // Surface::uid
+		std::atomic<uint32_t> checked {0}, differ {0};
+	};
+	static auto* found = new Found;
+	auto&        g     = G();
+	if (std::vector<uint64_t> wrong; [&] {
+		    const std::lock_guard lock(found->mutex);
+		    wrong.swap(found->wrong);
+		    return !wrong.empty();
+	    }()) {
+		for (auto& [address, list]: g.surfaces) {
+			for (auto& s: list) {
+				if (s->texture != nil && std::ranges::find(wrong, s->uid) != wrong.end()) {
+					char name[64];
+					std::snprintf(name, sizeof(name), "stale_%u_%llx_%ux%u", round, static_cast<unsigned long long>(address), s->layout.width, s->layout.height);
+					DumpTexture(s->texture, name);
+				}
+			}
+		}
+	}
+	if (const auto now = ClockNs(); now - last >= wait) {
+		last = now;
+		wait = again;
+	} else {
+		return;
+	}
+	if (round != 0) {
+		PSM_LOG("texcheck: round %u: %u textures compared, %u differ from the game's memory", round, found->checked.exchange(0), found->differ.exchange(0));
+	}
+	round++;
+	uint64_t total = 0;
+	std::vector<Surface*> order;
+	for (auto& [address, list]: g.surfaces) {
+		for (auto& p: list) {
+			if (p->uid >= from) {
+				order.push_back(p.get());
+			}
+		}
+	}
+	std::ranges::sort(order, {}, &Surface::uid);
+	from = 0; // (all of them: the next round starts at the beginning)
+	for (Surface* p: order) {
+		{
+			auto&      s       = *p;
+			const auto address = s.address;
+			if (total > (uint64_t {192} << 20u)) {
+				from = s.uid;
+				break;
+			}
+			if (s.texture == nil || !s.has_content || s.target || s.gpu_written || s.is_depth || s.is_stencil || s.samples != 1 || s.layout.volume ||
+			    s.transform != UploadTransform::None || s.use_frame + 1 < g.frame || s.mirror_uid != 0) {
+				continue;
+			}
+			const auto& plan = PlanOf(s);
+			if (plan->regions.empty() || Memory::MappedSpan(s.address, s.live) < s.live || Memory::GpuWriteTick(s.address, s.live) != 0) {
+				continue;
+			}
+			const auto     region = plan->regions[0];
+			const uint64_t bytes  = uint64_t {region.slice_bytes};
+			id<MTLBuffer>  out    = bytes != 0 ? [g.device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
+			if (out == nil || region.pitch_bytes < region.width * plan->bytes) {
+				continue;
+			}
+			total += bytes;
+			auto tiled  = std::make_shared<std::vector<uint8_t>>(s.live);
+			auto linear = std::make_shared<std::vector<uint8_t>>(plan->linear ? 0 : plan->staging_bytes);
+			(void)Memory::Read(s.address, tiled->data(), s.live);
+			if (!plan->linear) {
+				DetileCpu(*plan, tiled->data(), linear->data());
+			}
+			[BlitEncoder() copyFromTexture:s.texture
+			                   sourceSlice:0
+			                   sourceLevel:0
+			                  sourceOrigin:MTLOriginMake(0, 0, 0)
+			                    sourceSize:MTLSizeMake(region.texel_width, region.texel_height, 1)
+			                      toBuffer:out
+			             destinationOffset:0
+			        destinationBytesPerRow:region.pitch_bytes
+			      destinationBytesPerImage:bytes];
+			char text[200];
+			std::snprintf(text, sizeof(text), "0x%llx %ux%u l%u from %u fmt %u pf %u tile %u, 0x%llx bytes, its frame %llu, version %llu%s",
+			              static_cast<unsigned long long>(address), s.layout.width, s.layout.height, s.layout.layout_levels, s.first,
+			              uint32_t(s.layout.format), s.pixel_format, uint32_t(s.layout.tile), static_cast<unsigned long long>(s.live),
+			              static_cast<unsigned long long>(s.use_frame), static_cast<unsigned long long>(s.version), s.meta != 0 ? ", compressed" : "");
+			if (all && s.layout.width <= 1024) {
+				char name[64];
+				std::snprintf(name, sizeof(name), "tex_%u_%llx_%ux%u", round, static_cast<unsigned long long>(address), s.layout.width, s.layout.height);
+				DumpTexture(s.texture, name);
+				PSM_LOG("texcheck: %s", text);
+			}
+			[CommandBuffer() addCompletedHandler:[=, uid = s.uid, element = plan->bytes, line = std::string(text)](id<MTLCommandBuffer>) {
+				const auto* memory = linear->empty() ? tiled->data() + region.tiled_offset : linear->data() + region.linear_offset;
+				const auto* ours   = static_cast<const uint8_t*>(out.contents);
+				uint64_t    wrong  = 0;
+				for (uint32_t y = 0; y < region.height; y++) {
+					for (uint32_t x = 0; x < region.width; x++) {
+						const uint64_t at = uint64_t {y} * region.pitch_bytes + uint64_t {x} * element;
+						if (linear->empty() && region.tiled_offset + at + element > tiled->size()) {
+							continue;
+						}
+						wrong += std::memcmp(memory + at, ours + at, element) != 0 ? 1 : 0;
+					}
+				}
+				found->checked++;
+				if (wrong != 0) {
+					found->differ++;
+					PSM_LOG("texcheck: DIFFERS: %s: %llu of %llu elements", line.c_str(), static_cast<unsigned long long>(wrong),
+					        static_cast<unsigned long long>(uint64_t {region.width} * region.height));
+					const std::lock_guard lock(found->mutex);
+					found->wrong.push_back(uid);
+				}
+			}];
+		}
+	}
+}
+
+static void Census();
+static void MemGrowthStep();
 void TextureFrameEnd() {
+	CheckTextures();
+	Census();
+	MemGrowthStep();
 	auto& g = G();
 	g.frame++;
+	if (SurfWindow().On()) [[unlikely]] {
+		const bool was = SurfWindow().Active();
+		SurfWindow().Frame(g.frame, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		if (SurfWindow().Active() || was) {
+			PSM_LOG("surf p%llu f%llu ---- frame %s", SurfPresent(), (unsigned long long)g.frame,
+			        SurfWindow().Active() ? "logged" : "log ends");
+		}
+	}
+	// NPS5_PSM_TARGET_IDLE_FRAMES=<n> (0, off): a target all of whose memory newer ones were drawn over (and, with
+	// NPS5_PSM_TARGET_REACHED, one a newer image lies across) leaves once nothing used it for n frames, whatever the frame rate.
+	// The time rule (NPS5_PSM_TARGET_IDLE_S) waits 10 s: at 15 fps a game that places its frame's images anew every second
+	// leaves gigabytes of them behind in that time. Looked at every n/2 frames (at most 16).
+	if (g.target_idle_frames != 0 && g.trim && g.frame > g.target_idle_frames &&
+	    g.frame % std::clamp<uint64_t>(g.target_idle_frames / 2, 1, 16) == 0) {
+		ApplyUnmaps();
+		DropOverwritten(g.frame - g.target_idle_frames, 0);
+	}
 	if ((g.frame & 15u) == 0) {
 		ApplyUnmaps();
 		DropIdle();
 	}
 	if ((g.frame & 63u) != 0) {
 		return;
+	}
+	if (g.reuse.addr_cap != 0) {
+		std::vector<uint64_t> empty_addrs;
+		for (auto& [address, list]: g.surfaces) {
+			std::vector<TexReuse::AddrSlot> slots;
+			slots.reserve(list.size());
+			for (size_t i = 0; i < list.size(); i++) {
+				const auto& s = *list[i];
+				slots.push_back({i, s.texture != nil, s.target || s.gpu_written, s.dropped_kind != 0,
+				                 s.use_frame, s.use_tick, s.texture_bytes});
+			}
+			std::vector<size_t> prunes;
+			if (TexReuse::SelectDeadShellPrunes(slots, g.reuse.addr_cap, prunes) != 0) {
+				for (const size_t idx: prunes) {
+					DropSurface(list, idx);
+				}
+				if (list.empty()) {
+					empty_addrs.push_back(address);
+				}
+			}
+		}
+		for (const uint64_t address: empty_addrs) {
+			g.surfaces.erase(address);
+		}
 	}
 	if (g.entries.size() > 65536) {
 		g.entries.clear();
@@ -3002,6 +4091,325 @@ void TextureFrameEnd() {
 		if (list.empty()) {
 			g.surfaces.erase(o.address);
 		}
+	}
+}
+
+// NPS5_PSM_CENSUS=<seconds> (a diagnostic, off): every so many seconds, what the process holds and whether it is a second copy of
+// what the game already has in its memory. Lines "[psm] census: ...":
+//  task      the footprint the memory guard counts and its ledgers: graphics (Metal's own memory: textures, private buffers),
+//            internal (CPU pages: the game's memory as touched, our heaps), compressed.
+//  targets   textures the GPU writes, by last use; the bytes of game memory they stand for (sum, and as a union: several over
+//            the same bytes count once there); addresses with more than one.
+//  textures  read-only ones: Metal bytes against the game's bytes of the same levels (1.0: no expansion), block-compressed share.
+//  shapes    the largest groups of targets of one shape.
+static void Census() {
+	static const uint64_t every = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_CENSUS", 0), 0)) * 1000000000ull;
+	if (every == 0) {
+		return;
+	}
+	static uint64_t last = 0, start = ClockNs();
+	const uint64_t  now  = ClockNs();
+	if (now - last < every) {
+		return;
+	}
+	last    = now;
+	auto& g = G();
+	const double mb = 1048576.0;
+	const double t  = double(now - start) / 1e9;
+	{
+		task_vm_info_data_t    info {};
+		mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+		if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+			PSM_LOG("census: t %.0f f %llu task footprint %.0f MB: graphics %.0f internal %.0f compressed %.0f | device %.0f MB | purgeable %.0f",
+			        t, (unsigned long long)g.frame, double(info.phys_footprint) / mb, double(info.ledger_tag_graphics_footprint) / mb,
+			        double(info.internal) / mb, double(info.compressed) / mb, double(g.device.currentAllocatedSize) / mb,
+			        double(info.purgeable_volatile_pmap) / mb);
+		}
+	}
+	struct Age {
+		uint32_t count = 0;
+		uint64_t bytes = 0;
+	};
+	Age      ages[5]; // this frame, 1-15, 16-119, 120-599, 600+
+	Age      dead, never, storage, ro, ro_bc, ro_idle, multi, spare;
+	uint64_t target_bytes = 0, target_guest = 0, ro_guest = 0;
+	uint32_t targets = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> all, recent;
+	struct Shape {
+		uint32_t count = 0, used = 0;
+		uint64_t bytes = 0, guest = 0;
+	};
+	std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, Shape> shapes;
+	std::map<uint32_t, Age>                                                               ro_formats;
+	for (const auto& [address, list]: g.surfaces) {
+		uint32_t here = 0;
+		uint64_t here_bytes = 0, here_most = 0;
+		for (const auto& p: list) {
+			const auto& s = *p;
+			if (s.texture == nil) {
+				continue;
+			}
+			spare.count += uint32_t(s.spares.size());
+			spare.bytes += s.spares.size() * s.texture_bytes;
+			if (!(s.target || s.gpu_written)) {
+				ro.count++;
+				ro.bytes += s.texture_bytes;
+				ro_guest += s.live != 0 && s.first != 0 ? s.live : s.size;
+				if (s.block > 1) {
+					ro_bc.count++;
+					ro_bc.bytes += s.texture_bytes;
+				}
+				if (g.frame - s.use_frame >= 120) {
+					ro_idle.count++;
+					ro_idle.bytes += s.texture_bytes;
+				}
+				auto& f = ro_formats[s.pixel_format];
+				f.count++;
+				f.bytes += s.texture_bytes;
+				continue;
+			}
+			targets++;
+			here++;
+			here_bytes += s.texture_bytes;
+			here_most   = std::max(here_most, s.texture_bytes);
+			target_bytes += s.texture_bytes;
+			target_guest += s.size;
+			const uint64_t age = g.frame - s.use_frame;
+			auto&          a   = ages[age <= 1 ? 0 : age < 16 ? 1 : age < 120 ? 2 : age < 600 ? 3 : 4];
+			a.count++;
+			a.bytes += s.texture_bytes;
+			all.emplace_back(s.address, s.address + s.size);
+			if (age < 16) {
+				recent.emplace_back(s.address, s.address + s.size);
+			}
+			if (!s.gpu_written) {
+				never.count++;
+				never.bytes += s.texture_bytes;
+			} else if (s.size != 0 && OverwrittenBytes(s) >= s.size) {
+				dead.count++;
+				dead.bytes += s.texture_bytes;
+			}
+			if ((s.usage & MTLTextureUsageShaderWrite) != 0) {
+				storage.count++;
+				storage.bytes += s.texture_bytes;
+			}
+			auto& sh = shapes[{s.layout.width, s.layout.height, s.layout.volume ? s.layout.depth : s.layout.layers, s.layout.levels, s.pixel_format, s.samples}];
+			sh.count++;
+			sh.used += age < 16 ? 1 : 0;
+			sh.bytes += s.texture_bytes;
+			sh.guest += s.size;
+		}
+		if (here > 1) {
+			multi.count += here - 1;
+			multi.bytes += here_bytes - here_most;
+		}
+	}
+	const uint64_t all_union    = all.empty() ? 0 : MemGov::CoveredBytes(0, ~uint64_t {0}, all);
+	const uint64_t recent_union = recent.empty() ? 0 : MemGov::CoveredBytes(0, ~uint64_t {0}, recent);
+	uint64_t       recent_sum   = 0;
+	for (const auto& [lo, hi]: recent) {
+		recent_sum += hi - lo;
+	}
+	uint64_t staging = 0;
+	for (const auto& c: g.chunks) {
+		staging += c.size;
+	}
+	PSM_LOG("census: t %.0f targets %u (%.0f MB) by last use: this frame %u (%.0f) 1-15 %u (%.0f) 16-119 %u (%.0f) 120-599 %u (%.0f) 600+ %u (%.0f) | "
+	        "game bytes: sum %.0f MB, union %.0f MB; used in 16 frames: sum %.0f union %.0f | second+ at one address %u (%.0f MB) | "
+	        "all drawn over by newer %u (%.0f MB) never written %u (%.0f) storage %u (%.0f)",
+	        t, targets, double(target_bytes) / mb, ages[0].count, double(ages[0].bytes) / mb, ages[1].count, double(ages[1].bytes) / mb, ages[2].count,
+	        double(ages[2].bytes) / mb, ages[3].count, double(ages[3].bytes) / mb, ages[4].count, double(ages[4].bytes) / mb, double(target_guest) / mb,
+	        double(all_union) / mb, double(recent_sum) / mb, double(recent_union) / mb, multi.count, double(multi.bytes) / mb, dead.count,
+	        double(dead.bytes) / mb, never.count, double(never.bytes) / mb, storage.count, double(storage.bytes) / mb);
+	std::string formats;
+	{
+		std::vector<std::pair<uint32_t, Age>> order(ro_formats.begin(), ro_formats.end());
+		std::ranges::sort(order, [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+		for (size_t i = 0; i < order.size() && i < 8; i++) {
+			char text[64];
+			std::snprintf(text, sizeof(text), " pf%u:%u/%.0f", order[i].first, order[i].second.count, double(order[i].second.bytes) / mb);
+			formats += text;
+		}
+	}
+	PSM_LOG("census: t %.0f textures (read-only) %u: Metal %.0f MB for %.0f MB of game bytes; block-compressed %u (%.0f MB); unused 120+ frames %u (%.0f MB); "
+	        "spares %u (%.0f MB) staging %.0f MB | by Metal format (count/MB):%s",
+	        t, ro.count, double(ro.bytes) / mb, double(ro_guest) / mb, ro_bc.count, double(ro_bc.bytes) / mb, ro_idle.count, double(ro_idle.bytes) / mb,
+	        spare.count, double(spare.bytes) / mb, double(staging) / mb, formats.c_str());
+	std::string text;
+	{
+		std::vector<std::pair<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, Shape>> order(shapes.begin(), shapes.end());
+		std::ranges::sort(order, [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+		for (size_t i = 0; i < order.size() && i < 14; i++) {
+			const auto& [w, h, d, l, pf, n] = order[i].first;
+			char one[128];
+			std::snprintf(one, sizeof(one), " %ux%ux%u l%u pf%u s%u: %u (used %u) %.0f MB/game %.0f;", w, h, d, l, pf, n, order[i].second.count,
+			              order[i].second.used, double(order[i].second.bytes) / mb, double(order[i].second.guest) / mb);
+			text += one;
+		}
+	}
+	PSM_LOG("census: t %.0f shapes %zu, largest:%s", t, shapes.size(), text.c_str());
+	// Targets a newer write of another target reaches into without lying inside them (a transient heap that placed something else
+	// over a part of their memory): on the console those bytes are no longer theirs.
+	{
+		Age straddled[2], partly[2]; // [used in 16 frames, older]
+		for (const auto* x: Targets()) {
+			if (x->texture == nil || !x->gpu_written || x->size == 0) {
+				continue;
+			}
+			const bool old      = g.frame - x->use_frame >= 16;
+			bool       straddle = false, any = false;
+			for (const auto* o: Targets()) {
+				if (o == x || !o->gpu_written || o->write_serial <= x->write_serial || o->address >= x->address + x->size ||
+				    x->address >= o->address + o->size) {
+					continue;
+				}
+				const uint64_t lo = std::max(o->address, x->address), hi = std::min(o->address + o->size, x->address + x->size);
+				if (hi - lo <= 65536) {
+					continue;
+				}
+				any = true;
+				if (o->address < x->address || o->address + o->size > x->address + x->size) {
+					straddle = true;
+					break;
+				}
+			}
+			if (straddle) {
+				straddled[old].count++;
+				straddled[old].bytes += x->texture_bytes;
+			} else if (any) {
+				partly[old].count++;
+				partly[old].bytes += x->texture_bytes;
+			}
+		}
+		PSM_LOG("census: t %.0f targets a newer write of another reaches into from outside: used in 16 frames %u (%.0f MB), older %u (%.0f MB); "
+		        "only newer writes inside them: used %u (%.0f MB), older %u (%.0f MB)",
+		        t, straddled[0].count, double(straddled[0].bytes) / mb, straddled[1].count, double(straddled[1].bytes) / mb, partly[0].count,
+		        double(partly[0].bytes) / mb, partly[1].count, double(partly[1].bytes) / mb);
+	}
+	// NPS5_PSM_CENSUS_LIST=<a:b:c seconds>: at those times every target of 2 MiB and more, by address.
+	{
+		static std::vector<int64_t> at = [] {
+			std::vector<int64_t> v;
+			if (const char* e = std::getenv("NPS5_PSM_CENSUS_LIST"); e != nullptr) {
+				for (const char* c = e; *c != 0;) {
+					char* end = nullptr;
+					v.push_back(std::strtoll(c, &end, 10));
+					if (end == c) {
+						break;
+					}
+					c = *end != 0 ? end + 1 : end; // any separator
+				}
+			}
+			return v;
+		}();
+		if (!at.empty() && t >= double(at.front())) {
+			at.erase(at.begin());
+			std::vector<const Surface*> order;
+			for (const auto* x: Targets()) {
+				if (x->texture != nil && x->texture_bytes >= (2u << 20u)) {
+					order.push_back(x);
+				}
+			}
+			std::ranges::sort(order, [](const Surface* a, const Surface* b) { return a->address != b->address ? a->address < b->address : a->uid < b->uid; });
+			for (const auto* x: order) {
+				PSM_LOG("census-list: t %.0f 0x%llx +0x%llx %ux%ux%u l%u pf%u s%u %.1f MB used %llu written %llu ago%s%s%s", t,
+				        (unsigned long long)x->address, (unsigned long long)x->size, x->layout.width, x->layout.height,
+				        x->layout.volume ? x->layout.depth : x->layout.layers, x->layout.levels, x->pixel_format, x->samples,
+				        double(x->texture_bytes) / mb, (unsigned long long)(g.frame - x->use_frame),
+				        (unsigned long long)(x->gpu_written ? g.frame - x->write_frame : 0), x->gpu_written ? "" : " never-written",
+				        (x->usage & MTLTextureUsageShaderWrite) != 0 ? " storage" : "", x->is_depth ? " depth" : "");
+			}
+		}
+	}
+	char line[2048];
+	if (Memory::FormatCensus(line, sizeof(line)) > 0) {
+		PSM_LOG("census: t %.0f %s", t, line);
+	}
+}
+
+// NPS5_PSM_MEM_GROWTH=1 (default off): every N frames (default 60; NPS5_PSM_MEM_GROWTH_EVERY=<N> or
+// NPS5_PSM_MEM_GROWTH=<N>), logs the top allocation classes by bytes and count with deltas (targets,
+// textures, views, heaps, windows) plus the top growing guest addresses/shapes.
+static void MemGrowthStep() {
+	static MemGrowth::Tracker tracker(MemGrowth::FromEnv());
+	auto&                     g = G();
+	if (!tracker.ShouldSample(g.frame)) {
+		return;
+	}
+	MemGrowth::Snapshot snap;
+	snap.frame                    = g.frame;
+	snap.time_ns                  = ClockNs();
+	snap.footprint_bytes          = MemGov::Footprint();
+	snap.compare_nondepth_lookups = g.compare_nondepth_lookups;
+	snap.addr_cap_evictions       = g.addr_cap_evictions;
+	snap.view_cap_evictions       = g.view_cap_evictions;
+
+	auto& c_targets  = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Targets)];
+	auto& c_textures = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Textures)];
+	auto& c_views    = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Views)];
+	auto& c_heaps    = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Heaps)];
+	auto& c_windows  = snap.classes[static_cast<size_t>(MemGrowth::ClassId::Windows)];
+
+	for (const auto& [address, list]: g.surfaces) {
+		MemGrowth::AddrStat a;
+		a.address            = address;
+		uint64_t largest_tex = 0;
+		for (const auto& p: list) {
+			const auto& s = *p;
+			if (s.texture == nil) {
+				continue;
+			}
+			a.live++;
+			a.bytes += s.texture_bytes;
+			c_views.count += s.views.size();
+			if (s.texture_bytes >= largest_tex) {
+				largest_tex    = s.texture_bytes;
+				a.width        = s.layout.width;
+				a.height       = s.layout.height;
+				a.depth_layer  = s.layout.volume ? s.layout.depth : s.layout.layers;
+				a.pixel_format = s.pixel_format;
+			}
+			for (const auto& spare: s.spares) {
+				c_textures.count++;
+				c_textures.bytes += s.texture_bytes;
+				c_views.count += spare.views.size();
+				a.bytes += s.texture_bytes;
+			}
+			if (s.target || s.gpu_written) {
+				c_targets.count++;
+				c_targets.bytes += s.texture_bytes;
+				a.targets++;
+			} else {
+				c_textures.count++;
+				c_textures.bytes += s.texture_bytes;
+				a.ro++;
+				if (s.mirror_uid != 0) {
+					snap.mirrored_count++;
+					snap.mirrored_bytes += s.texture_bytes;
+					a.mirrored++;
+				}
+			}
+		}
+		if (a.live != 0) {
+			snap.addrs.push_back(a);
+		}
+	}
+	for (const auto& chunk: g.chunks) {
+		c_heaps.count++;
+		c_heaps.bytes += chunk.size;
+	}
+	const auto mem = Memory::GetAllocSnapshot();
+	c_heaps.count += mem.upload_ring_count + mem.bda_count;
+	c_heaps.bytes += mem.upload_ring_bytes + mem.bda_bytes;
+	c_windows.count   = mem.windows_count;
+	c_windows.bytes   = mem.windows_bytes;
+	snap.mapped_bytes = mem.mapped_bytes;
+	snap.device_bytes = g.device != nil ? uint64_t(g.device.currentAllocatedSize) : mem.device_bytes;
+
+	const auto report = tracker.Step(snap);
+	PSM_LOG("%s", report.summary_line.c_str());
+	if (!report.addrs_line.empty()) {
+		PSM_LOG("%s", report.addrs_line.c_str());
 	}
 }
 
@@ -3055,8 +4463,8 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
 	const int  more = std::snprintf(
         out, static_cast<size_t>(size),
         "held %u: targets %.0f MB (idle %.0f) whole %.0f trimmed %.0f (saved %.0f) idle %.0f spare %.0f "
-        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | bind %.2f ms/f memo %.0f of %.0f wrong %llu "
-        "| idle targets overwritten %.0f MB, dropped %llu (%.0f MB) | ",
+        "| dropped idle %llu stale %llu (%.0f MB) grown %llu | bind %.2f ms/f memo %.0f of %.0f wrong %llu bindless %.2f ms/f in %.0f "
+        "| idle targets overwritten %.0f MB, dropped %llu (%.0f MB, %llu by rewrite, %llu reached; later drawn again %llu+%llu, sampled again %llu+%llu) | ",
         held, double(target_bytes) / mb, double(idle_targets) / mb, double(whole) / mb,
         double(trimmed) / mb, double(saved) / mb, double(idle) / mb, double(spare_bytes) / mb,
         (unsigned long long)now.dropped_idle, (unsigned long long)now.dropped_stale,
@@ -3064,7 +4472,11 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(bind.resolve_ns - prev_bind.resolve_ns) / 1e6 / f,
         double(bind.memo_hits - prev_bind.memo_hits) / f,
         double(bind.memo_asked - prev_bind.memo_asked) / f, (unsigned long long)bind.memo_wrong,
-        double(overwritten) / mb, (unsigned long long)now.dropped_targets, double(now.dropped_target_bytes) / mb);
+        double(bind.bindless_ns - prev_bind.bindless_ns) / 1e6 / f, double(bind.bindless_stages - prev_bind.bindless_stages) / f,
+        double(overwritten) / mb, (unsigned long long)now.dropped_targets, double(now.dropped_target_bytes) / mb,
+        (unsigned long long)now.dropped_rewritten, (unsigned long long)now.dropped_reached,
+        (unsigned long long)now.drop_redrawn[0], (unsigned long long)now.drop_redrawn[1],
+        (unsigned long long)now.drop_sampled[0], (unsigned long long)now.drop_sampled[1]);
 	prev_bind = bind;
 	if (more < 0 || more >= size) {
 		return more;
@@ -3089,7 +4501,15 @@ int FormatTextureStats(char* out, int size, uint32_t frames) {
         double(now.memory_uploads - prev.memory_uploads) / f,
         double(now.target_hits - prev.target_hits) / f, double(now.null_binds - prev.null_binds) / f,
         (unsigned long long)now.views, (unsigned long long)now.samplers, (unsigned long long)now.kept);
+	int extra = 0;
+	if (PublishLogOn() && n > 0 && n < size) {
+		extra = std::snprintf(out + (n - more), static_cast<size_t>(size - (n - more)), " publishes %.2f (%.3f MB)",
+		                      double(now.published - prev.published) / f,
+		                      double(now.published_bytes - prev.published_bytes) / 1048576.0 / f);
+		extra = extra > 0 ? extra : 0;
+	}
 	prev = now;
+	return n + extra;
 	return n;
 }
 

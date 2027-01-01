@@ -135,6 +135,28 @@ int main() {
 	Publish(mon); Publish(mon); CHECK(st.seq.load() == s0 + 1);
 	Publish(adaptive); CHECK(st.seq.load() == s0 + 2);
 	CHECK(Snapshot().name == "Built-in");
+	// ceiling (KYTY_FPS_AUTOCAP_MAX=60)
+	{
+		// adaptive 120 Hz (ProMotion): held at 60 whatever the game does
+		Controller m(30.0, 60.0);
+		NEAR(m.SetScreen(Screen{"PM", 120.0, true}, 0), 60.0);
+		Run(m, 0, 60, 70); NEAR(m.Cap(), 60.0);
+		Run(m, 60, 60, 45); NEAR(m.Cap(), 60.0);
+		// fixed 120 Hz: a game at 70 is held at 60, never probes up to 120
+		Controller f(30.0, 60.0);
+		NEAR(f.SetScreen(Screen{"F120", 120.0, false}, 0), 60.0);
+		Run(f, 0, 120, 70); NEAR(f.Cap(), 60.0);
+		Run(f, 120, 120, 200); NEAR(f.Cap(), 60.0);
+		// and one that drops below 60 goes to 40 (120/3)
+		Run(f, 240, 20, 45); NEAR(f.Cap(), 40.0);
+		// fixed 60 Hz: as without the ceiling: 60 when held, 30 when the game cannot hold 60
+		Controller s(30.0, 60.0), plain(30.0);
+		NEAR(s.SetScreen(Screen{"F60", 60.0, false}, 0), plain.SetScreen(Screen{"F60", 60.0, false}, 0));
+		Run(s, 0, 80, 70); Run(plain, 0, 80, 70); NEAR(s.Cap(), 60.0); NEAR(plain.Cap(), 60.0);
+		Run(s, 80, 20, 45); Run(plain, 80, 20, 45); NEAR(s.Cap(), 30.0); NEAR(plain.Cap(), 30.0);
+		// without the ceiling, ProMotion stays uncapped as before
+		NEAR(plain.SetScreen(Screen{"PM", 120.0, true}, 200), 0.0);
+	}
 	std::printf(g_fail ? "FAILED %d\n" : "OK\n", g_fail);
 	return g_fail != 0;
 }

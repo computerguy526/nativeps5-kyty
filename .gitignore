@@ -33,3 +33,6 @@ CMakeUserPresets.json
 
 # nativeps5 build tree (README.md)
 /build-arm64/
+
+# hang watchdog dumps of local conformance runs
+_HangTrace/

@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/metalfxLogic.h"
 #include "graphics/host_gpu/renderer/metalfxUe.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -23,7 +24,9 @@ struct UeSettings {
 	uint32_t          max_in_w = 1920;
 	float             mv_sign = 1.0f, jitter_sign = 1.0f, jitter_sign_y = 1.0f;
 	bool              depth_reversed = false, depth_reversed_set = false;
-	bool              auto_exposure = false;
+	// As metalfx.cpp: MetalFX measures the exposure itself unless KYTY_METALFX_AUTO_EXPOSURE=0. (With an exposure of 1 a title's
+	// pre-exposed HDR scene blew out to lavender and white in Rayman's level 1 and menus.)
+	bool              auto_exposure = true;
 };
 
 // From the KYTY_METALFX* words; `get` = std::getenv. (Defaults as metalfx.cpp.)
@@ -70,6 +73,8 @@ struct UeImage {
 	uint64_t   id = 0; // any name the caller gives it; 0: not bound
 	uint32_t   w = 0, h = 0;
 	ImageClass cls = ImageClass::Other;
+	uint32_t   format  = 0; // any number, the same for the same format
+	bool       written = false;
 };
 
 // What the caller does with the dispatch.
@@ -77,6 +82,7 @@ enum class UeAction : uint8_t { Run, Skip, Scale };
 
 struct UeJob {
 	uint64_t           color = 0, depth = 0, motion = 0, output = 0; // UeImage ids
+	uint64_t           second = 0; // it gets the output's picture as well (MetalFx::SecondOutput); 0: none
 	MetalFx::Fsr3Frame frame;
 	bool               content        = false; // the inputs may be larger than the content
 	bool               reset          = false;
@@ -126,7 +132,8 @@ public:
 			m_depth = m_depth_r32 = m_motion = m_color = 0;
 		}
 		const uint32_t index  = m_index++;
-		uint64_t       color = 0, output = 0;
+		uint64_t       color = 0, output = 0, second = 0;
+		auto           twice = MetalFx::SecondOutput::None;
 		bool           last = false;
 		if (m.fsr30) {
 			const auto pick = [&](const MetalFx::UeRole& role, uint64_t& to) {
@@ -144,6 +151,12 @@ public:
 			if (m.roles.output.Set() && m.roles.output.hash == hash) {
 				pick(m.roles.output, output);
 				last = true;
+				const auto at = static_cast<size_t>(m.roles.output.binding);
+				if (output != 0 && at + 1 < images.size() && images[at + 1].id != 0 && images[at + 1].id != output) {
+					const auto &a = images[at], &b = images[at + 1];
+					twice  = MetalFx::SecondOutputOf(b.written, b.w, b.h, b.format, a.w, a.h, a.format);
+					second = twice == MetalFx::SecondOutput::Copy ? b.id : 0;
+				}
 			}
 			color = m_color;
 		} else {
@@ -189,9 +202,15 @@ public:
 		    (m.fsr30 && m_color_class != ImageClass::HdrColor && m_color_class != ImageClass::Color)) {
 			return Fail(flip, "an input is missing");
 		}
-		if (f.in_w >= f.out_w || f.in_h >= f.out_h || f.in_w > m.max_in_w || f.out_w > 3 * f.in_w ||
+		// A picture as large as its output is MetalFX's too: that is the game's dynamic resolution at its top, where a light
+		// scene (a menu) comes and goes every few frames. Each time the title's own filter would take over, unsharpened and with
+		// the history of when it ran last, and MetalFX would start again behind it: the whole picture flickers.
+		if (f.in_w > f.out_w || f.in_h > f.out_h || f.in_w > m.max_in_w || f.out_w > 3 * f.in_w ||
 		    f.out_h > 3 * f.in_h) {
 			return Fail(flip, "no upscale");
+		}
+		if (twice == MetalFx::SecondOutput::Own) {
+			return Fail(flip, "a second output of another kind");
 		}
 		const bool uv = m.fsr30 && m.roles.motion.uv;
 		if (m.fsr30 && !uv && (f.mv_cancel[0] != 0.0f || f.mv_cancel[1] != 0.0f)) {
@@ -202,6 +221,7 @@ public:
 		job.depth   = depth;
 		job.motion  = m_motion;
 		job.output  = output;
+		job.second  = second;
 		job.frame   = f;
 		job.content = m.fsr30;
 		job.reset   = block_reset || m_last_eval + 1 != flip;
@@ -315,6 +335,7 @@ struct TitleFrame {
 	uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0, frame = 0;
 	float    jitter[4] {}; // UV: this frame's, the last one's
 	bool     motion = false;
+	bool     cut    = false; // the camera has jumped: the title's own pass shows this frame alone
 };
 inline constexpr size_t TitleConstantBytes = 56;
 
@@ -325,16 +346,18 @@ inline constexpr size_t TitleConstantBytes = 56;
 	f.out_h  = words[5];
 	f.in_w   = words[6];
 	f.in_h   = words[7];
+	f.cut    = words[10] == 1;
 	f.frame  = words[11];
 	f.motion = words[13] != 0;
 	return f;
 }
 
-// Whether MetalFX starts again from this frame: its frames are not one after the other, or a size changed.
+// Whether MetalFX starts again from this frame: the camera has jumped, its frames are not one after the other, or a size
+// changed.
 class TitleHistory {
 public:
 	[[nodiscard]] bool Observe(const TitleFrame& f) {
-		const bool reset = !m_any || f.frame != m_last.frame + 1u || f.in_w != m_last.in_w ||
+		const bool reset = !m_any || f.cut || f.frame != m_last.frame + 1u || f.in_w != m_last.in_w ||
 		                   f.in_h != m_last.in_h || f.out_w != m_last.out_w || f.out_h != m_last.out_h;
 		m_last = f;
 		m_any  = true;
@@ -345,6 +368,140 @@ public:
 private:
 	TitleFrame m_last;
 	bool       m_any = false;
+};
+
+// NPS5_PSM_METALFX_4K (off): a title's own upscale pass draws a picture smaller than the screen; its effects work on that,
+// and the draw that brings it to the screen's colours also stretches it. MetalFX does that better:
+//   1: temporal MetalFX goes from the scene to the screen's size at once. The title's effects get it made smaller, and
+//      what they changed is put on the large one before that last draw.
+//   2: temporal MetalFX as without the word, and the spatial one from the effects' result to the screen's size.
+// What is drawn on the screen's size before or after (the HUD) stays as it is.
+enum class FullMode : uint8_t { Off, Temporal, Spatial };
+
+struct PictureImage {
+	uint32_t w = 0, h = 0;
+	bool     hdr = false; // colours from before the last draw's curve
+};
+
+// Which draw that is, and the screen's size: from the picture's own size, frame after frame.
+class FullSize {
+public:
+	static constexpr uint32_t MostMissed = 30; // frames
+
+	// The upscale pass drew w x h.
+	void Drawn(uint32_t w, uint32_t h) {
+		if (m_waiting && ++m_missed > MostMissed) {
+			m_full_w = m_full_h = 0;
+		}
+		if (w != m_w || h != m_h) {
+			m_full_w = m_full_h = 0;
+		}
+		m_w       = w;
+		m_h       = h;
+		m_waiting = true;
+	}
+	[[nodiscard]] bool Waiting() const { return m_waiting; }
+	// Whether tw x th is the picture's shape, larger.
+	[[nodiscard]] bool Larger(uint32_t tw, uint32_t th) const {
+		const auto skew = static_cast<int64_t>(m_w) * th - static_cast<int64_t>(m_h) * tw;
+		return tw > m_w && th > m_h && skew <= int64_t {tw} + th && -skew <= int64_t {tw} + th;
+	}
+	// A draw into tw x th: which of its images is the picture (the scene's colours at its size, on a larger target of its
+	// shape); -1: none.
+	[[nodiscard]] int Pick(std::span<const PictureImage> images, uint32_t tw, uint32_t th) const {
+		if (!m_waiting || !Larger(tw, th)) {
+			return -1;
+		}
+		for (size_t i = 0; i < images.size(); i++) {
+			if (images[i].hdr && images[i].w == m_w && images[i].h == m_h) {
+				return static_cast<int>(i);
+			}
+		}
+		return -1;
+	}
+	void Found(uint32_t tw, uint32_t th) {
+		m_waiting = false;
+		m_missed  = 0;
+		m_full_w  = tw;
+		m_full_h  = th;
+	}
+	// The size to scale in_w x in_h to for a picture of out_w x out_h. False: it isn't known yet, or it is more than three
+	// times the input, which MetalFX doesn't do.
+	[[nodiscard]] bool Full(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, uint32_t& w, uint32_t& h) const {
+		if (out_w != m_w || out_h != m_h || m_full_w == 0 || m_full_w > 3u * in_w || m_full_h > 3u * in_h) {
+			return false;
+		}
+		w = m_full_w;
+		h = m_full_h;
+		return true;
+	}
+
+private:
+	uint32_t m_w = 0, m_h = 0, m_full_w = 0, m_full_h = 0, m_missed = 0;
+	bool     m_waiting = false;
+};
+
+// NPS5_PSM_METALFX_JITTER=1 (off): the scene's draws are moved by a part of a pixel, another one each frame, and temporal
+// MetalFX is told. It makes a picture's detail of what several frames sampled in other places; a title's own jitter may be
+// far smaller than that (made for an upscaler of its own), and then there is no more in many frames than in one.
+class SceneJitter {
+public:
+	// The upscale pass made its picture: the next frame's offset, for a scene of in_w x in_h that becomes out_w wide.
+	void Next(uint32_t in_w, uint32_t in_h, uint32_t out_w) {
+		const auto phases = std::clamp(8u * out_w * out_w / std::max(in_w * in_w, 1u), 8u, 128u); // (Apple's: 8 x the pixels)
+		m_index           = m_index % phases + 1u;
+		m_x               = Halton(m_index, 2) - 0.5f;
+		m_y               = Halton(m_index, 3) - 0.5f;
+		m_w               = in_w;
+		m_h               = in_h;
+	}
+	// Not in the next frame: its picture may be made another way.
+	void Stop() { m_w = m_h = 0; }
+	// What a w x h scene's draws of this frame are moved by, in pixels, to the right and down.
+	[[nodiscard]] bool Of(uint32_t w, uint32_t h, float (&move)[2]) const {
+		if (m_w == 0 || w != m_w || h != m_h) {
+			return false;
+		}
+		move[0] = m_x;
+		move[1] = m_y;
+		return true;
+	}
+	[[nodiscard]] static float Halton(uint32_t index, uint32_t base) {
+		float f = 1.0f, r = 0.0f;
+		for (; index > 0; index /= base) {
+			f /= static_cast<float>(base);
+			r += f * static_cast<float>(index % base);
+		}
+		return r;
+	}
+
+private:
+	uint32_t m_index = 0, m_w = 0, m_h = 0;
+	float    m_x = 0.0f, m_y = 0.0f;
+};
+
+// What the log says of a title's upscale pass: when its sizes or its state change (a title that draws some frames at
+// another size, or whose camera jumps, shows in no other way), at most Most times.
+class TitleChanges {
+public:
+	static constexpr uint32_t Most = 200;
+
+	// Whether this frame's differs from the last one's; frames: how many there were of those.
+	[[nodiscard]] bool Observe(const TitleFrame& f, bool scaled, uint32_t& frames) {
+		const bool same = m_any && f.in_w == m_last.in_w && f.in_h == m_last.in_h && f.out_w == m_last.out_w &&
+		                  f.out_h == m_last.out_h && f.motion == m_last.motion && f.cut == m_last.cut && scaled == m_scaled;
+		frames   = m_frames;
+		m_frames = same ? m_frames + 1u : 1u;
+		m_last   = f;
+		m_scaled = scaled;
+		m_any    = true;
+		return !same && m_told < Most && ++m_told != 0;
+	}
+
+private:
+	TitleFrame m_last;
+	bool       m_scaled = false, m_any = false;
+	uint32_t   m_frames = 0, m_told = 0;
 };
 
 enum class TitleAction : uint8_t { Draw, Sharpen, Scale };

@@ -655,6 +655,9 @@ constexpr uint32_t CallPartitionParamReportHi = 1;
 constexpr uint32_t CallPartitionParamTargetLo = 2;
 constexpr uint32_t CallPartitionParamTargetHi = 3;
 constexpr uint32_t CallPartitionReportSlots   = 512;
+// KYTY_CALL_TARGET_SLOTS (ShaderCalls.h): CallStateParam(CallTargetParamBase + i) is dword i of the
+// call-target block (BindingLayout::call_target_dword), not of the call-state block.
+constexpr uint32_t CallTargetParamBase = 0x1000;
 constexpr uint32_t PartitionDropVariable      = 0x7ffffff0u;
 // Call-split callee programs (CallSplitPlan.cpp BuildCode): the lanes whose call matched the callee
 // the dispatch runs (SplitTargetCompare). A shaded-only SaveChanged stores just these lanes.
@@ -670,6 +673,10 @@ struct BindingLayout {
 	// wave header addresses, wave stride, callee address), after the dispatch thread extents.
 	uint32_t                       call_state_dword    = PushData::NoStart;
 	static constexpr uint32_t      CallStateDwords     = 9;
+	// KYTY_CALL_TARGET_SLOTS: call_target_dwords push dwords (two per target slot: guest address
+	// low, high) after the call-state block; the renderer fills them per dispatch.
+	uint32_t                       call_target_dword   = PushData::NoStart;
+	uint32_t                       call_target_dwords  = 0;
 	uint32_t                       memory_offset_dword = 0;
 	uint32_t                       memory_offset_count = 0;
 	// Per-draw GET_LOD_STATS field of each image (one dword each, LodStatsReport::ImageField:

@@ -1,7 +1,17 @@
 // psm: MetalFX and the sharpen (psm_scaler.h). The settings of the scalers are those of the shipped
 // stack's driver bridge (KosmicKrisp mtl_fx.m), without Metal 4.
 
+#include "graphics/psm/psm_gputime_hooks.h"
+#include "graphics/psm/psm_optime.h"
 #include "graphics/psm/psm_scaler.h"
+
+#include "graphics/psm/psm_scaler_memo.h"
+
+#include <thread>
+#include <optional>
+#include <pthread.h>
+#include <string>
+#include <time.h>
 
 #include "graphics/psm/psm.h"
 
@@ -39,6 +49,9 @@ struct State {
 	id<MTLComputePipelineState> cas   = nil;
 	id<MTLComputePipelineState> bias  = nil;
 	id<MTLRenderPipelineState>  cas_target[2] = {}; // RGBA16F, RG11B10F
+	id<MTLRenderPipelineState>  shrink[2]     = {}; // the same
+	id<MTLComputePipelineState> detail        = nil;
+	bool                        full_failed   = false;
 	bool                        cas_failed = false;
 	std::vector<Entry>          entries;
 	std::vector<ScratchTexture> scratch;
@@ -48,6 +61,122 @@ struct State {
 State& S() {
 	static auto* state = new State; // never destroyed
 	return *state;
+}
+
+// NPS5_PSM_SCALER_PREWARM (psm_scaler_memo.h): the temporal scaler made ahead by a helper thread.
+struct Prewarmed {
+	id<MTLFXTemporalScaler> scaler = nil;
+	uint64_t                bytes  = 0;
+};
+struct Prewarm {
+	bool                         on = false;
+	std::string                  path;
+	std::vector<ScalerMemo::Size> also; // NPS5_PSM_SCALER_ALSO (psm_scaler_memo.h)
+	ScalerMemo::Pool<Prewarmed>  pool;
+};
+Prewarm& W() {
+	static auto* w = new Prewarm; // never destroyed
+	return *w;
+}
+
+id<MTLFXTemporalScaler> MakeTemporal(id<MTLDevice> device, const std::array<NSUInteger, 11>& k) {
+	auto* d                 = [MTLFXTemporalScalerDescriptor new];
+	d.colorTextureFormat    = static_cast<MTLPixelFormat>(k[1]);
+	d.depthTextureFormat    = static_cast<MTLPixelFormat>(k[2]);
+	d.motionTextureFormat   = static_cast<MTLPixelFormat>(k[3]);
+	d.outputTextureFormat   = static_cast<MTLPixelFormat>(k[4]);
+	d.inputWidth            = k[5];
+	d.inputHeight           = k[6];
+	d.outputWidth           = k[7];
+	d.outputHeight          = k[8];
+	d.autoExposureEnabled   = k[9] != 0 ? YES : NO;
+	d.requiresSynchronousInitialization = YES;
+	if (k[10] != 0) {
+		d.inputContentPropertiesEnabled = YES;
+		d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+		d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+	}
+	return [d newTemporalScalerWithDevice:device];
+}
+
+ScalerMemo::Key MemoKey(const std::array<NSUInteger, 11>& k) {
+	ScalerMemo::Key out {};
+	for (size_t i = 0; i < k.size(); i++) out[i] = k[i];
+	return out;
+}
+
+// Once, when the device is known: the memo's scaler is made on a thread of its own.
+void StartPrewarm(id<MTLDevice> device) {
+	auto& w = W();
+	w.on    = EnvInt("NPS5_PSM_SCALER_PREWARM", 0) != 0;
+	if (const char* a = std::getenv("NPS5_PSM_SCALER_ALSO"); a != nullptr && *a != 0) {
+		w.also = ScalerMemo::ParseAlso(a);
+		PSM_LOG("metalfx: NPS5_PSM_SCALER_ALSO=%s: %s", a,
+		        w.also.empty() ? "not understood (want <w>x<h>[,<w>x<h>...]): off"
+		                       : "scalers of these input sizes are made ahead and kept");
+	}
+	if (!w.on) return;
+	if (const char* p = std::getenv("NPS5_PSM_SCALER_MEMO"); p != nullptr && *p != 0) {
+		w.path = p;
+	} else if (const char* dir = std::getenv("NPS5_PSM_CACHE_DIR"); dir != nullptr && *dir != 0) {
+		w.path = std::string(dir) + "/psm.scaler.memo";
+	}
+	ScalerMemo::Key memo {};
+	if (!ScalerMemo::Load(w.path, memo)) {
+		PSM_LOG("metalfx: scaler prewarm on, no memo yet (%s): the first scaler is made in its frame", w.path.c_str());
+		return;
+	}
+	if (![MTLFXTemporalScalerDescriptor supportsDevice:device] || !w.pool.Begin(memo)) return;
+	std::thread([device, memo] {
+		pthread_setname_np("psm scaler prewarm");
+		std::array<NSUInteger, 11> k {};
+		for (size_t i = 0; i < k.size(); i++) k[i] = static_cast<NSUInteger>(memo[i]);
+		const uint64_t start  = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		const uint64_t before = device.currentAllocatedSize;
+		Prewarmed      made;
+		@autoreleasepool {
+			made.scaler = MakeTemporal(device, k);
+		}
+		const uint64_t after = device.currentAllocatedSize;
+		made.bytes           = made.scaler != nil && after > before ? after - before : 0;
+		const bool ok        = made.scaler != nil;
+		const bool kept      = W().pool.Finish(ok ? std::optional<Prewarmed>(made) : std::nullopt);
+		PSM_LOG("metalfx: prewarm %s a temporal scaler %lux%lu -> %lux%lu off the frame in %.1f ms%s",
+		        ok ? "made" : "COULD NOT make", (unsigned long)k[5], (unsigned long)k[6], (unsigned long)k[7],
+		        (unsigned long)k[8], double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6,
+		        ok && !kept ? " (the session asked for another: dropped)" : "");
+	}).detach();
+}
+
+// NPS5_PSM_SCALER_ALSO: a scaler of a listed size is there; the other listed sizes are made by a helper thread (one at
+// a time: the pool holds one), unless one is there already.
+bool HaveTemporal(const std::array<NSUInteger, 11>& key);
+void PrewarmAlso(id<MTLDevice> device, const std::array<NSUInteger, 11>& made) {
+	auto& w = W();
+	if (w.also.empty()) return;
+	for (const auto& memo: ScalerMemo::AlsoKeys(MemoKey(made), w.also)) {
+		std::array<NSUInteger, 11> k {};
+		for (size_t i = 0; i < k.size(); i++) k[i] = static_cast<NSUInteger>(memo[i]);
+		if (HaveTemporal(k) || !w.pool.Begin(memo)) continue;
+		std::thread([device, k] {
+			pthread_setname_np("psm scaler also");
+			const uint64_t start  = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			const uint64_t before = device.currentAllocatedSize;
+			Prewarmed      made_ahead;
+			@autoreleasepool {
+				made_ahead.scaler = MakeTemporal(device, k);
+			}
+			const uint64_t after = device.currentAllocatedSize;
+			made_ahead.bytes     = made_ahead.scaler != nil && after > before ? after - before : 0;
+			const bool ok        = made_ahead.scaler != nil;
+			const bool kept      = W().pool.Finish(ok ? std::optional<Prewarmed>(made_ahead) : std::nullopt);
+			PSM_LOG("metalfx: also %s a temporal scaler %lux%lu -> %lux%lu off the frame in %.1f ms%s",
+			        ok ? "made" : "COULD NOT make", (unsigned long)k[5], (unsigned long)k[6], (unsigned long)k[7],
+			        (unsigned long)k[8], double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6,
+			        ok && !kept ? " (the session asked for another: dropped)" : "");
+		}).detach();
+		return; // the pool holds one: the next listed size after this one is taken
+	}
 }
 
 // The kernel of host_gpu/shaders/gpu_cas_sharpen.comp (its CPU reference: sharpenLogic.h CasTexel).
@@ -138,13 +267,67 @@ bool CasReady() {
 	return s.cas != nil;
 }
 
+NSString* const g_full_source =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "constexpr sampler linear_edge(filter::linear, address::clamp_to_edge);\n"
+     "vertex float4 psm_full_vertex(uint i [[vertex_id]]) {\n"
+     "  return float4(i == 1u ? 3.0f : -1.0f, i == 2u ? 3.0f : -1.0f, 0.0f, 1.0f);\n"
+     "}\n"
+     "fragment float4 psm_shrink(float4 at [[position]], texture2d<float> src [[texture(0)]],\n"
+     "                           constant float2& size [[buffer(0)]]) {\n"
+     "  const float2 uv = at.xy / size, o = 0.25f / size;\n"
+     "  return 0.25f * (src.sample(linear_edge, uv - o) + src.sample(linear_edge, uv + o) +\n"
+     "                  src.sample(linear_edge, uv + float2(o.x, -o.y)) + src.sample(linear_edge, uv + float2(-o.x, o.y)));\n"
+     "}\n"
+     "kernel void psm_detail(texture2d<float, access::read> detail [[texture(0)]], texture2d<float> base [[texture(1)]],\n"
+     "                       texture2d<float> changed [[texture(2)]], texture2d<float, access::write> dst [[texture(3)]],\n"
+     "                       uint2 p [[thread_position_in_grid]]) {\n"
+     "  const float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(), dst.get_height());\n"
+     "  const float4 c = changed.sample(linear_edge, uv, level(0.0f));\n"
+     "  const float3 v = detail.read(p).rgb + (c.rgb - base.sample(linear_edge, uv, level(0.0f)).rgb);\n"
+     "  const uint3 bits = as_type<uint3>(v) & 0x7f800000u;\n" // the finite test, fast math or not
+     "  dst.write(float4(select(clamp(v, 0.0f, 65504.0f), c.rgb, bits == 0x7f800000u), c.a), p);\n"
+     "}\n";
+
+bool FullReady() {
+	auto& s = S();
+	if (s.detail == nil && !s.full_failed) {
+		NSError*           error   = nil;
+		MTLCompileOptions* options = [MTLCompileOptions new];
+		options.mathMode           = MTLMathModeSafe;
+		id<MTLLibrary>  library    = [s.device newLibraryWithSource:g_full_source options:options error:&error];
+		id<MTLFunction> function   = [library newFunctionWithName:@"psm_detail"];
+		id<MTLComputePipelineState> detail =
+		    function != nil ? [s.device newComputePipelineStateWithFunction:function error:&error] : nil;
+		for (int i = 0; i < 2 && detail != nil; i++) {
+			auto* d                           = [MTLRenderPipelineDescriptor new];
+			d.label                           = @"scaler: shrink";
+			d.vertexFunction                  = [library newFunctionWithName:@"psm_full_vertex"];
+			d.fragmentFunction                = [library newFunctionWithName:@"psm_shrink"];
+			d.colorAttachments[0].pixelFormat = i == 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float;
+			s.shrink[i] = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
+			if (s.shrink[i] == nil) {
+				detail = nil;
+			}
+		}
+		s.detail = detail;
+		if (detail == nil) {
+			s.full_failed = true;
+			PSM_LOG("metalfx: no kernels for NPS5_PSM_METALFX_4K (%s)", error != nil ? error.localizedDescription.UTF8String : "?");
+		}
+	}
+	return s.detail != nil;
+}
+
 // Frees what no evaluation used for a long time (the sizes of a loading screen). The command buffers
 // that use it hold it.
 void Sweep() {
 	auto& s = S();
 	std::erase_if(s.entries, [&](const Entry& e) {
-		if (s.calls - e.last_use <= IdleCalls) {
-			return false;
+		if (s.calls - e.last_use <= IdleCalls ||
+		    (e.key[0] == 1 && e.temporal != nil && ScalerMemo::Kept(MemoKey(e.key), W().also))) {
+			return false; // NPS5_PSM_SCALER_ALSO: kept
 		}
 		s.stats.bytes -= e.bytes;
 		return true;
@@ -158,6 +341,13 @@ void Sweep() {
 	});
 	s.stats.scalers  = static_cast<uint32_t>(s.entries.size());
 	s.stats.textures = static_cast<uint32_t>(s.scratch.size());
+}
+
+bool HaveTemporal(const std::array<NSUInteger, 11>& key) {
+	for (const auto& e: S().entries) {
+		if (e.key == key && e.temporal != nil) return true;
+	}
+	return false;
 }
 
 Entry* Find(const std::array<NSUInteger, 11>& key) {
@@ -184,8 +374,8 @@ bool Flat(id<MTLTexture> t) {
 // An encoder after everything recorded so far; the scaler's fence follows it.
 void Before(id<MTLCommandBuffer> cb) {
 	auto&                     s    = S();
-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-	blit.label                     = @"scaler: before";
+	id<MTLBlitCommandEncoder> blit = GpuTime::TsBlit(cb, "scaler: before");
+	blit.label = @"scaler: before";
 	if (s.order.blit_begin != nullptr) {
 		s.order.blit_begin(blit);
 	}
@@ -200,8 +390,8 @@ void Before(id<MTLCommandBuffer> cb) {
 // The encoder between the scaler and everything recorded later: copies `from` to `to` when given.
 void After(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to) {
 	auto&                     s    = S();
-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-	blit.label                     = @"scaler: after";
+	id<MTLBlitCommandEncoder> blit = GpuTime::TsBlit(cb, "scaler: after");
+	blit.label = @"scaler: after";
 	[blit waitForFence:s.fence];
 	if (from != nil && to != nil) {
 		[blit copyFromTexture:from
@@ -225,8 +415,8 @@ void After(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to) {
 // The sharpen, as the encoder between the scaler (or Before) and everything recorded later.
 void EncodeCas(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to, float strength) {
 	auto&                        s       = S();
-	id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
-	compute.label                        = @"sharpen";
+	id<MTLComputeCommandEncoder> compute = GpuTime::TsCompute(cb, "sharpen");
+	compute.label = @"sharpen";
 	[compute waitForFence:s.fence];
 	[compute setComputePipelineState:s.cas];
 	[compute setTexture:from atIndex:0];
@@ -253,8 +443,8 @@ void DrawCas(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to, fl
 	rp.colorAttachments[0].texture     = to;
 	rp.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
 	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-	id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
-	encoder.label                       = @"sharpen";
+	id<MTLRenderCommandEncoder> encoder = GpuTime::TsRender(cb, rp, "sharpen");
+	encoder.label = @"sharpen";
 	if (s.order.render_begin != nullptr) {
 		s.order.render_begin(encoder);
 	}
@@ -313,6 +503,7 @@ void Init(id<MTLDevice> device, const Order& order) {
 		s.fence.label = @"psm scaler";
 		s.word        = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
 		s.word.label  = @"psm scaler order";
+		StartPrewarm(device);
 	}
 }
 
@@ -339,8 +530,10 @@ id<MTLTexture> Scratch(MTLPixelFormat format, NSUInteger width, NSUInteger heigh
 	                                                         mipmapped:NO];
 	d.storageMode          = MTLStorageModePrivate;
 	d.usage                = usage;
+	OpTime::Scope  op(OpTime::Op::ScratchNew);
 	id<MTLTexture> texture = [s.device newTextureWithDescriptor:d];
 	if (texture != nil) {
+		op.Bytes(texture.allocatedSize);
 		texture.label = @"psm scaler";
 		s.scratch.push_back({texture, slot, s.calls});
 		s.stats.bytes += texture.allocatedSize;
@@ -358,7 +551,7 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	}
 	s.calls++;
 	Sweep();
-	const bool content = job.in_w < job.color.width || job.in_h < job.color.height;
+	const bool content = job.content || job.in_w < job.color.width || job.in_h < job.color.height;
 	auto*      e       = Find({1, job.color.pixelFormat, job.depth.pixelFormat, job.motion.pixelFormat,
 	                           job.output.pixelFormat, job.color.width, job.color.height, job.output.width,
 	                           job.output.height, job.auto_exposure ? NSUInteger {1} : NSUInteger {0},
@@ -369,26 +562,34 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	e->last_use = s.calls;
 	if (e->fresh && e->temporal == nil) {
 		const uint64_t before = s.device.currentAllocatedSize;
-		if (SupportsTemporal()) {
-			auto* d                 = [MTLFXTemporalScalerDescriptor new];
-			d.colorTextureFormat    = job.color.pixelFormat;
-			d.depthTextureFormat    = job.depth.pixelFormat;
-			d.motionTextureFormat   = job.motion.pixelFormat;
-			d.outputTextureFormat   = job.output.pixelFormat;
-			d.inputWidth            = job.color.width;
-			d.inputHeight           = job.color.height;
-			d.outputWidth           = job.output.width;
-			d.outputHeight          = job.output.height;
-			d.autoExposureEnabled   = job.auto_exposure ? YES : NO;
-			d.requiresSynchronousInitialization = YES;
-			if (content) {
-				d.inputContentPropertiesEnabled = YES;
-				d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:s.device];
-				d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:s.device];
+		auto&          w      = W();
+		uint64_t       ahead  = 0;
+		bool           taken  = false;
+		if (w.on || !w.also.empty()) {
+			if (auto made = w.pool.Take(MemoKey(e->key)); made.has_value() && made->scaler != nil) {
+				e->temporal = made->scaler;
+				ahead       = made->bytes;
+				taken       = true;
+				s.stats.prewarm_taken++;
 			}
-			e->temporal = [d newTemporalScalerWithDevice:s.device];
 		}
-		NoteMade(*e, "temporal", before, e->temporal != nil);
+		if (e->temporal == nil && SupportsTemporal()) {
+			OpTime::Scope op(OpTime::Op::ScalerMake);
+			e->temporal = MakeTemporal(s.device, e->key);
+			if (w.on && e->temporal != nil) {
+				const bool saved = ScalerMemo::Save(w.path, MemoKey(e->key));
+				PSM_LOG("metalfx: scaler prewarm: made in the frame; memo %s (%s)", saved ? "written" : "NOT written",
+				        w.path.c_str());
+			}
+		}
+		NoteMade(*e, taken ? "temporal (prewarmed, taken)" : "temporal", before, e->temporal != nil);
+		if (taken) {
+			e->bytes = ahead;
+			s.stats.bytes += ahead;
+		}
+		if (e->temporal != nil) {
+			PrewarmAlso(s.device, e->key);
+		}
 	}
 	auto scaler = e->temporal;
 	if (scaler == nil) {
@@ -428,8 +629,8 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	}
 	Before(cb);
 	if (biased) {
-		id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
-		compute.label                        = @"scaler: motion";
+		id<MTLComputeCommandEncoder> compute = GpuTime::TsCompute(cb, "scaler: motion");
+		compute.label = @"scaler: motion";
 		[compute waitForFence:s.fence];
 		[compute setComputePipelineState:s.bias];
 		[compute setTexture:job.motion atIndex:0];
@@ -455,7 +656,11 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job) {
 	const bool reset          = job.reset || e->fresh;
 	scaler.reset              = reset ? YES : NO;
 	scaler.fence              = s.fence;
-	[scaler encodeToCommandBuffer:cb];
+	{
+		OpTime::Scope op(OpTime::Op::ScalerEncode);
+		GpuTime::TsNote("metalfx");
+		[scaler encodeToCommandBuffer:cb];
+	}
 	s.stats.resets += reset ? 1 : 0;
 	scaler.colorTexture  = nil;
 	scaler.depthTexture  = nil;
@@ -518,11 +723,65 @@ bool Spatial(id<MTLCommandBuffer> cb, const SpatialJob& job) {
 	scaler.inputContentWidth  = job.in_w;
 	scaler.inputContentHeight = job.in_h;
 	scaler.fence              = s.fence;
+	GpuTime::TsNote("metalfx");
 	[scaler encodeToCommandBuffer:cb];
 	scaler.colorTexture  = nil;
 	scaler.outputTexture = nil;
 	After(cb, target != job.output ? target : nil, job.output);
 	s.stats.spatial++;
+	return true;
+}
+
+bool Shrink(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to) {
+	auto& s = S();
+	if (cb == nil || s.fence == nil || !Flat(from) || !SharpenFits(to, MTLTextureUsageRenderTarget) || !FullReady()) {
+		return Refuse();
+	}
+	auto* rp                            = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture      = to;
+	rp.colorAttachments[0].loadAction   = MTLLoadActionDontCare;
+	rp.colorAttachments[0].storeAction  = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> encoder = GpuTime::TsRender(cb, rp, "scaler: shrink");
+	encoder.label = @"scaler: shrink";
+	if (s.order.render_begin != nullptr) {
+		s.order.render_begin(encoder);
+	}
+	[encoder waitForFence:s.fence beforeStages:MTLRenderStageFragment];
+	const float size[2] {static_cast<float>(to.width), static_cast<float>(to.height)};
+	[encoder setRenderPipelineState:s.shrink[to.pixelFormat == MTLPixelFormatRGBA16Float ? 0 : 1]];
+	[encoder setFragmentTexture:from atIndex:0];
+	[encoder setFragmentBytes:size length:sizeof(size) atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	if (s.order.render_end != nullptr) {
+		s.order.render_end(encoder);
+	}
+	[encoder endEncoding];
+	return true;
+}
+
+bool Detail(id<MTLCommandBuffer> cb, const DetailJob& job) {
+	auto& s = S();
+	if (cb == nil || s.fence == nil || !Flat(job.detail) || !Flat(job.small) || !Flat(job.changed) || !Flat(job.output) ||
+	    job.output.width != job.detail.width || job.output.height != job.detail.height ||
+	    (job.output.usage & MTLTextureUsageShaderWrite) == 0 || !FullReady()) {
+		return Refuse();
+	}
+	id<MTLComputeCommandEncoder> compute = GpuTime::TsCompute(cb, "scaler: detail");
+	compute.label = @"scaler: detail";
+	if (s.order.compute_begin != nullptr) {
+		s.order.compute_begin(compute);
+	}
+	[compute waitForFence:s.fence];
+	[compute setComputePipelineState:s.detail];
+	[compute setTexture:job.detail atIndex:0];
+	[compute setTexture:job.small atIndex:1];
+	[compute setTexture:job.changed atIndex:2];
+	[compute setTexture:job.output atIndex:3];
+	[compute dispatchThreads:MTLSizeMake(job.output.width, job.output.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	if (s.order.compute_end != nullptr) {
+		s.order.compute_end(compute);
+	}
+	[compute endEncoding];
 	return true;
 }
 
@@ -540,8 +799,8 @@ bool Sharpen(id<MTLCommandBuffer> cb, id<MTLTexture> texture, float strength) {
 	if (copy == nil) {
 		return false;
 	}
-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-	blit.label                     = @"sharpen: copy";
+	id<MTLBlitCommandEncoder> blit = GpuTime::TsBlit(cb, "sharpen: copy");
+	blit.label = @"sharpen: copy";
 	if (s.order.blit_begin != nullptr) {
 		s.order.blit_begin(blit);
 	}

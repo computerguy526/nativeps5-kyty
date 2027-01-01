@@ -1,15 +1,20 @@
 #include "graphics/psm/psm_spirv.h"
+#include "graphics/psm/psm_merge.h"
+#include "graphics/psm/psm_feedback_early.h"
+#include "graphics/psm/psm_segptr.h"
 
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cctype>
 #include <cstdlib>
 #include <exception>
 #include <map>
 #include <spirv_cross/spirv_msl.hpp>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,6 +33,14 @@ constexpr uint32_t KindCount = static_cast<uint32_t>(Kind::Count);
 // of pixels at once: the smaller budget.
 constexpr uint32_t    LoopBudgetCompute  = 262144;
 constexpr uint32_t    LoopBudgetGraphics = 4096;
+// ShaderFlagSizedBudget: iterations = SizedBudgetWords() / (words of the largest loop), at least SizedBudgetMin.
+// 2^26 and 1,024 cut real work: a fog kernel of 67,045 words that goes through 64 slices, and in each of them through 9
+// volumes, 4 cascades and as many as 64 lights, runs 5,185 iterations. What so many words cost a thread is far less than they
+// say: an iteration of an inner loop is charged as one of the whole. The time of a job is the dispatch's bound's to keep.
+constexpr uint32_t    SizedBudgetDefault = 1u << 29u;
+constexpr uint32_t    SizedBudgetMin     = 4096;
+// ShaderFlagSwapCap: retries of one compare-and-swap.
+constexpr uint32_t    SwapRetries        = 1024;
 std::atomic<uint32_t> g_graphics_budget {LoopBudgetGraphics};
 std::atomic<uint32_t> g_ray_nodes {0};
 constexpr uint32_t    RecompilerRayNodes = 8192; // KYTY_RT_NODE_BUDGET's default, a lane's
@@ -591,6 +604,86 @@ spv::ExecutionModel Model(ShaderType stage) {
 	}
 }
 
+// The words of the largest loop of a module: from its header block to its merge block (blocks are in structured
+// order; a nested loop is part of the one around it). 0: no loop. What one unit of a loop budget can cost.
+uint32_t LoopBodyWords(std::span<const uint32_t> in) {
+	std::unordered_map<uint32_t, size_t> merges; // merge block id -> word index of the loop's header
+	size_t                               label = 5, widest = 0;
+	for (size_t i = 5; i < in.size() && (in[i] >> 16u) != 0; i += in[i] >> 16u) {
+		const auto op = static_cast<spv::Op>(in[i] & 0xffffu);
+		if (op == spv::OpLabel) {
+			label = i;
+			if (const auto it = merges.find(in[i + 1]); it != merges.end()) {
+				widest = std::max(widest, i - it->second);
+				merges.erase(it);
+			}
+		} else if (op == spv::OpLoopMerge) {
+			merges[in[i + 1]] = label;
+		}
+	}
+	return static_cast<uint32_t>(std::min<size_t>(widest, 0xffffffffu));
+}
+
+// ShaderFlagSizedBudget: a loop budget whose worst case does not grow with the program. One unit costs at most the
+// loop's words, so the iterations a thread may spend are SizedBudgetWords() / words, between SizedBudgetMin and `most`.
+uint32_t SizedLoopBudget(uint32_t body_words, uint32_t most) {
+	if (body_words == 0) return most;
+	return std::clamp<uint32_t>(SizedBudgetWords() / body_words, SizedBudgetMin, most);
+}
+
+// ShaderFlagSwapCap: a retry loop of a compare-and-swap (SPIRV-Cross's do { ... } while (!compare_exchange(...) && ...))
+// gets a count of its own, SwapRetries, per execution of the loop, instead of the thread's shared budget. A cap that
+// is spent leaves the loop as a swap that lost to nobody, which is what a never-ending retry would not do either.
+// Returns the loops changed.
+uint32_t MslSwapCap(std::string& msl) {
+	std::vector<std::string> lines;
+	{
+		std::stringstream in(msl);
+		for (std::string l; std::getline(in, l);) lines.push_back(l);
+	}
+	const auto indent = [&](const std::string& l) { return l.find_first_not_of(' '); };
+	const std::string check = "if (psm_budget == 0u) break;", spend = "psm_budget--;";
+	uint32_t changed = 0;
+	for (size_t i = 0; i + 3 < lines.size(); i++) {
+		const auto n = indent(lines[i]);
+		if (n == std::string::npos || lines[i].substr(n) != "do" || lines[i + 1].substr(std::min(lines[i + 1].size(), n)) != "{") continue;
+		size_t close = 0;
+		for (size_t j = i + 2; j < lines.size(); j++) {
+			if (indent(lines[j]) == n && lines[j].compare(n, 8, "} while ") == 0) {
+				close = j;
+				break;
+			}
+		}
+		if (close == 0 || lines[close].find("compare_exchange") == std::string::npos) continue;
+		const auto m = n + 4;
+		if (lines[i + 2].substr(std::min(lines[i + 2].size(), m)) != check || lines[i + 3].substr(std::min(lines[i + 3].size(), m)) != spend) continue;
+		lines[i + 2] = std::string(m, ' ') + "if (psm_retry == 0u) break;";
+		lines[i + 3] = std::string(m, ' ') + "psm_retry--;";
+		lines[i]     = std::string(n, ' ') + "uint psm_retry = " + std::to_string(SwapRetries) + "u;\n" + lines[i];
+		changed++;
+	}
+	if (changed == 0) return 0;
+	msl.clear();
+	for (const auto& l: lines) msl += l + "\n";
+	return changed;
+}
+
+// ShaderFlagDispatchBudget: the program's loop budget is also at most the dispatch's (psm_dispatch_record.w, one
+// constant, read once into the thread's budget). Returns false: no budget to cap.
+bool MslDispatchBudget(std::string& msl) {
+	const std::string head = "uint psm_budget = ";
+	const auto        at   = msl.find(head);
+	const auto        main = msl.find(" main0(");
+	if (at == std::string::npos || main == std::string::npos || at < main) return false;
+	const auto end = msl.find("u;", at);
+	if (end == std::string::npos) return false;
+	const std::string number = msl.substr(at + head.size(), end - at - head.size());
+	if (number.empty() || number.find_first_not_of("0123456789") != std::string::npos) return false;
+	msl.replace(at, end + 2 - at, head + "min(" + number + "u, psm_dispatch_record.w);");
+	msl.insert(main + 7, "constant uint4& psm_dispatch_record [[buffer(" + std::to_string(DispatchBudgetBufferIndex) + ")]], ");
+	return true;
+}
+
 // Spends the loop budget: the first statement of every loop SPIRV-Cross wrote leaves it once the
 // budget is 0. Line based: the loop keyword starts a line and its "{" is the next line (the form
 // SPIRV-Cross writes). Returns the loops found in `found`, those given a check in `capped`.
@@ -922,6 +1015,62 @@ uint32_t RayNodeLimit() {
 	return g_ray_nodes.load(std::memory_order_relaxed);
 }
 
+namespace {
+// NPS5_PSM_FEEDBACK_EARLY: how many pixel texts were converted with each verdict; one line every 256 texts and at the 16th.
+std::atomic<uint32_t> g_feedback_early[static_cast<uint32_t>(FeedbackEarly::Verdict::Count)] {};
+void NoteFeedbackEarly(FeedbackEarly::Verdict v) {
+	g_feedback_early[static_cast<uint32_t>(v)].fetch_add(1, std::memory_order_relaxed);
+	uint32_t total = 0;
+	for (const auto& c: g_feedback_early) total += c.load(std::memory_order_relaxed);
+	if (total != 16 && total % 256 != 0) return;
+	std::string line;
+	for (uint32_t i = 0; i < static_cast<uint32_t>(FeedbackEarly::Verdict::Count); i++) {
+		const auto n = g_feedback_early[i].load(std::memory_order_relaxed);
+		if (n != 0) line += std::string(" ") + FeedbackEarly::Name(static_cast<FeedbackEarly::Verdict>(i)) + " " + std::to_string(n);
+	}
+	std::fprintf(stderr, "[psm] feedback early: %u pixel texts:%s\n", total, line.c_str());
+}
+} // namespace
+
+// NPS5_PSM_FEEDBACK_DROP: texts seen / texts changed; one line at the 16th text and every 256.
+static std::atomic<uint32_t> g_feedback_drop[2] {};
+static std::atomic<uint32_t> g_feedback_drop_verdict[static_cast<uint32_t>(FeedbackEarly::Verdict::Count)] {};
+static void NoteFeedbackDrop(const FeedbackEarly::Drop& d) {
+	g_feedback_drop[d.dropped ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+	if (!d.dropped) g_feedback_drop_verdict[static_cast<uint32_t>(d.verdict)].fetch_add(1, std::memory_order_relaxed);
+	const auto total = g_feedback_drop[0].load(std::memory_order_relaxed) + g_feedback_drop[1].load(std::memory_order_relaxed);
+	if (total != 16 && total % 256 != 0) return;
+	std::string line;
+	for (uint32_t i = 0; i < static_cast<uint32_t>(FeedbackEarly::Verdict::Count); i++) {
+		const auto n = g_feedback_drop_verdict[i].load(std::memory_order_relaxed);
+		if (n != 0) line += std::string(" ") + FeedbackEarly::Name(static_cast<FeedbackEarly::Verdict>(i)) + " " + std::to_string(n);
+	}
+	std::fprintf(stderr, "[psm] feedback drop: %u pixel texts: dropped %u, kept%s\n", total,
+	             g_feedback_drop[1].load(std::memory_order_relaxed), line.empty() ? " 0" : line.c_str());
+}
+
+uint32_t FeedbackEarlyCount(FeedbackEarly::Verdict v) {
+	return g_feedback_early[static_cast<uint32_t>(v)].load(std::memory_order_relaxed);
+}
+
+// NPS5_PSM_FEEDBACK_EARLY=2: kill-form texts seen / changed; one line at the 16th text and every 256.
+static std::atomic<uint32_t> g_kill_early[2] {};
+static void NoteKillEarly(bool added, FeedbackEarly::Verdict v) {
+	g_kill_early[added ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+	const auto total = g_kill_early[0].load(std::memory_order_relaxed) + g_kill_early[1].load(std::memory_order_relaxed);
+	if (total != 16 && total % 256 != 0) return;
+	std::fprintf(stderr, "[psm] feedback early kill form: %u pixel variants, early tests added to %u (last kept: %s)\n", total,
+	             g_kill_early[1].load(std::memory_order_relaxed), added ? "-" : FeedbackEarly::Name(v));
+}
+
+uint32_t KillEarlyCount(bool added) {
+	return g_kill_early[added ? 1 : 0].load(std::memory_order_relaxed);
+}
+
+uint32_t FeedbackDropCount(bool dropped) {
+	return g_feedback_drop[dropped ? 1 : 0].load(std::memory_order_relaxed);
+}
+
 MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t flags,
                      uint32_t missing_inputs) {
 	MslResult  result;
@@ -933,6 +1082,9 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	scan_options.loop_budget = stage == ShaderType::Compute || stage == ShaderType::Mesh
 	                               ? LoopBudgetCompute
 	                               : g_graphics_budget.load(std::memory_order_relaxed);
+	if ((flags & ShaderFlagSizedBudget) != 0 && stage == ShaderType::Compute) {
+		scan_options.loop_budget = SizedLoopBudget(LoopBodyWords(spirv), scan_options.loop_budget);
+	}
 	scan_options.fast_half   = (flags & ShaderFlagFastHalf) != 0;
 	scan_options.short_flush = (flags & ShaderFlagShortFlush) != 0;
 	scan_options.ray_nodes   = (flags & ShaderFlagRayLimit) != 0 ? RayNodeLimit() : 0;
@@ -976,6 +1128,24 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 	if (!scan.atomics64.empty() && AnyRead(spirv, scan.atomics64)) {
 		result.error = "64-bit atomic whose result is read";
 		return result;
+	}
+	if ((flags & ShaderFlagFeedbackDrop) != 0 && stage == ShaderType::Pixel) {
+		// NPS5_PSM_FEEDBACK_DROP (psm_feedback_early.h): no feedback stores in pixel programs (heaps resolved whole instead).
+		NoteFeedbackDrop(FeedbackEarly::DropFeedback(scan.words, IR::BindlessDescriptorSet, IR::BindlessFeedback));
+	}
+	if ((flags & ShaderFlagFeedbackEarly) != 0 && stage == ShaderType::Pixel) {
+		// NPS5_PSM_FEEDBACK_EARLY (psm_feedback_early.h): early tests where the bindless feedback is the only write.
+		const auto check = FeedbackEarly::Check(scan.words, IR::BindlessDescriptorSet, IR::BindlessFeedback);
+		bool       added = check.verdict == FeedbackEarly::Verdict::Early && FeedbackEarly::AddEarlyTests(scan.words, check.entry);
+		NoteFeedbackEarly(added ? FeedbackEarly::Verdict::Early
+		                        : (check.verdict == FeedbackEarly::Verdict::Early ? FeedbackEarly::Verdict::Malformed : check.verdict));
+	}
+	if ((flags & ShaderFlagKillEarly) != 0 && stage == ShaderType::Pixel) {
+		// NPS5_PSM_FEEDBACK_EARLY=2 (psm_feedback_early.h KillEarlyOk): the per-draw variant of a program with a discard, for draws
+		// that write neither depth nor stencil. Anything else is left as it is (the variant then has the plain text).
+		const auto check = FeedbackEarly::Check(scan.words, IR::BindlessDescriptorSet, IR::BindlessFeedback);
+		const bool added = FeedbackEarly::KillEarlyOk(check) && FeedbackEarly::AddEarlyTests(scan.words, check.entry);
+		NoteKillEarly(added, check.verdict);
 	}
 	try {
 		MslCompiler compiler(std::move(scan.words), (flags & ShaderFlagWaveAll) != 0);
@@ -1180,9 +1350,23 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			if ((flags & ShaderFlagVectorReads) != 0) MslVectorReads(msl);
 			if ((flags & ShaderFlagSelectReads) != 0) MslSelectReads(msl);
 		}
-		if ((flags & ShaderFlagPageGroups) != 0) MslGroupPages(msl);
+		if (stage == ShaderType::Compute && (flags & ShaderFlagVectorRows) != 0) (void)MslVectorRows(msl);
+		if ((flags & ShaderFlagSwapCap) != 0) MslSwapCap(msl);
+		// (NPS5_PSM_PAGE_GROUPS=verify: only where the loop count's slot is there to say what it found.)
+		const bool counted     = (flags & ShaderFlagLoopCount) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute && scan.budget_var != 0;
+		const bool page_verify = (flags & ShaderFlagPageVerify) != 0;
+		const bool page_strict = (flags & ShaderFlagPageStrict) != 0; // (=strict: exactly the reads verify compares, nothing else)
+		if ((flags & ShaderFlagPageGroups) != 0 && ((!page_verify && !page_strict) || counted)) MslGroupPages(msl, page_verify, page_strict);
+		if ((flags & ShaderFlagSegmentPtr) != 0 && refl.uses_bda) MslSegmentPointers(msl, SegmentPointerCount);
 		if ((flags & ShaderFlagLoopReset) != 0) MslResetLoopBudget(msl, scan_options.loop_budget);
 		if ((flags & ShaderFlagLoopExit) != 0) MergeLoopExits(msl);
+		if ((flags & ShaderFlagDispatchBudget) != 0 && (flags & ShaderFlagLoopReset) == 0 && stage == ShaderType::Compute &&
+		    scan.budget_var != 0 && MslDispatchBudget(msl)) {
+			refl.loop_words = std::max<uint32_t>(LoopBodyWords(spirv), 1u);
+		}
+		if (counted) {
+			MslLoopCount(msl, nullptr, page_verify && (flags & ShaderFlagPageGroups) != 0);
+		}
 		if (constant_pointers) {
 			const std::string from = "reinterpret_cast<device ", to = "reinterpret_cast<constant ";
 			for (size_t at = 0; (at = msl.find(from, at)) != std::string::npos; at += to.size()) {
@@ -1205,12 +1389,10 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		};
 		if ((flags & ShaderFlagFastTrig) != 0) fast({"sin(", "cos("});
 		if ((flags & ShaderFlagFastRoots) != 0) fast({"rsqrt(", "sqrt("});
-		if ((flags & ShaderFlagNodeCall) != 0) {
-			const std::string inlined = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(";
-			if (const auto at = msl.find(inlined); at != std::string::npos) {
-				msl.replace(at, inlined.size(), "static __attribute__((noinline))\nuint4 bvh_node_test(");
-			}
-		}
+		if ((flags & ShaderFlagNodeCall) != 0) (void)MslCallNodeTest(msl);
+		if ((flags & ShaderFlagHelperCalls) != 0) (void)MslCallHelpers(msl, HelperCallMinBytes);
+		if (stage == ShaderType::Compute && (flags & ShaderFlagBdaFast) != 0) (void)MslBdaFast(msl);
+		if ((flags & ShaderFlagNoDepthExport) != 0 && stage == ShaderType::Pixel && MslDropDepthExport(msl)) refl.writes_depth = false;
 		if ((scan_options.constant_reads || scan_options.device_vars != nullptr) && scan.has_array_length) {
 			// SPIRV-Cross declares the size tables of storage buffers only.
 			const auto main_at = msl.find(" main0(");
@@ -1237,6 +1419,18 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 				msl.insert(body + 3, lines);
 			}
 		}
+		if (stage == ShaderType::Mesh && scan.has_array_length && MeshEntrySizesOn()) {
+			// NPS5_PSM_MESH_ENTRY_SIZES: a mesh entry passes the size tables of `buffers` and its views on to the
+			// functions it calls, but SPIRV-Cross declares none of them in it (Metal: undeclared identifier).
+			std::vector<std::pair<std::string, uint32_t>> sizes;
+			for (const auto& item: items) {
+				if (item.cls != SlotClass::Buffer || item.set != 0) continue;
+				const auto plain = compiler.get_name(item.id) + "BufferSize";
+				sizes.emplace_back("spvDescriptorSet0_" + plain, slot_of[item.binding]);
+				sizes.emplace_back(plain, slot_of[item.binding]);
+			}
+			(void)MslDeclareEntrySizes(msl, sizes);
+		}
 		if (stage == ShaderType::Mesh) {
 			// The counts are the guest program's: its outputs are copied up to the declared maximum.
 			const auto cap = [&](const char* size, uint32_t limit) {
@@ -1251,6 +1445,7 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 			};
 			cap("spvMeshSizes.x", refl.mesh_vertices);
 			cap("spvMeshSizes.y", refl.mesh_primitives);
+			(void)MslMeshClipDistance(msl);
 		}
 		if (missing_inputs != 0 && !MslDropInputs(msl, missing_inputs)) {
 			result.error = "missing inputs: unexpected MSL";
@@ -1259,6 +1454,13 @@ MslResult SpirvToMsl(std::span<const uint32_t> spirv, ShaderType stage, uint32_t
 		if ((flags & ShaderFlagRectList) != 0 && !MslRectList(msl)) {
 			result.error = "rect list: unexpected MSL";
 			return result;
+		}
+		if ((flags & ShaderFlagMergedGroups) != 0 && stage != ShaderType::Pixel) { // (pixel: the bit is ShaderFlagKillEarly)
+			std::string why;
+			if (stage != ShaderType::Compute || refl.loop_words != 0 || !Merge::MslMergeGroups(msl, &why)) {
+				result.error = "merged groups: " + (why.empty() ? std::string("not a plain compute kernel") : why);
+				return result;
+			}
 		}
 		if (scan.exact) {
 			// NoContraction: the exact programs (vertex positions) are compiled uncontracted as a
@@ -1333,6 +1535,80 @@ bool StructMembers(const std::string& msl, const std::string& name, std::vector<
 }
 
 } // namespace
+
+uint32_t SizedBudgetWords() {
+	static const uint32_t words = [] {
+		const char* env = std::getenv("NPS5_PSM_SIZED_BUDGET_WORDS");
+		return env != nullptr && *env != 0 ? static_cast<uint32_t>(std::min<unsigned long long>(std::strtoull(env, nullptr, 0), UINT32_MAX))
+		                                   : SizedBudgetDefault;
+	}();
+	return words;
+}
+
+uint32_t SizedComputeBudget(uint32_t loop_words) {
+	return SizedLoopBudget(loop_words, LoopBudgetCompute);
+}
+
+bool MslLoopCount(std::string& msl, uint32_t* uncounted, bool page_verify) {
+	const std::string use = "using namespace metal;\n", entry = " main0(", budget = "    uint psm_budget = ";
+	const auto        main = msl.find(entry);
+	const auto        own  = main == std::string::npos ? main : msl.find(budget, main);
+	const auto        line = own == std::string::npos ? own : msl.find('\n', own);
+	const auto        end  = line == std::string::npos ? line : msl.find("\n}", line);
+	if (end == std::string::npos || msl.find(use) == std::string::npos || msl.find(use) > main || msl.compare(main + entry.size(), 1, ")") == 0) {
+		return false;
+	}
+	const std::string say = std::string("psm_loops_ended(psm_loop_hits, psm_budget_given - psm_budget, psm_budget == 0u, psm_swaps_out);") +
+	                        (page_verify ? " psm_pages_ended(psm_loop_hits, psm_pages_checked);\n" : "\n");
+	std::string       out = msl.substr(0, line + 1) + "    const uint psm_budget_given = psm_budget;\n    uint psm_swaps_out = 0u;\n" +
+	                  (page_verify ? "    uint psm_pages_checked = 0u;\n" : "");
+	const std::string spent = "if (psm_retry == 0u) break;";
+	uint32_t          swaps = 0;
+	for (size_t pos = line + 1; pos <= end; ) { // the entry point's lines
+		const auto             stop   = msl.find('\n', pos);
+		const std::string_view text(msl.data() + pos, stop - pos);
+		const auto             indent = text.find_first_not_of(' ');
+		const auto             body   = indent == std::string_view::npos ? std::string_view() : text.substr(indent);
+		if (body == "return;") {
+			out.append(indent, ' ');
+			out += say;
+		}
+		if (body == spent) {
+			out.append(indent, ' ');
+			out += "if (psm_retry == 0u) { psm_swaps_out++; break; }\n";
+			swaps++;
+		} else {
+			out.append(text);
+			out += "\n";
+		}
+		pos = stop + 1;
+	}
+	out += "    " + say;
+	out += msl.substr(end + 1);
+	if (uncounted != nullptr) {
+		*uncounted = 0;
+		for (size_t at = 0; (at = msl.find(spent, at)) != std::string::npos; at += spent.size()) {
+			(*uncounted)++;
+		}
+		*uncounted -= swaps;
+	}
+	out.insert(main + entry.size(), "device atomic_uint* psm_loop_hits [[buffer(" + std::to_string(LoopCountBufferIndex) + ")]], ");
+	out.insert(out.find(use) + use.size(),
+	           "static inline __attribute__((always_inline)) void psm_loops_ended(device atomic_uint* hits, uint used, bool out, uint swaps)\n"
+	           "{\n"
+	           "    if (out) atomic_fetch_add_explicit(hits, 1u, memory_order_relaxed);\n"
+	           "    if (swaps != 0u) atomic_fetch_add_explicit(hits + 1, swaps, memory_order_relaxed);\n"
+	           "    if (used > atomic_load_explicit(hits + 2, memory_order_relaxed)) atomic_fetch_max_explicit(hits + 2, used, memory_order_relaxed);\n"
+	           "}\n" +
+	               std::string(page_verify ? "static inline __attribute__((always_inline)) void psm_pages_ended(device atomic_uint* hits, uint checked)\n"
+	                                         "{\n"
+	                                         "    if (checked != 0u && (atomic_load_explicit(hits + 3, memory_order_relaxed) & 0x7fffffffu) < 0x40000000u)\n"
+	                                         "        atomic_fetch_add_explicit(hits + 3, 1u, memory_order_relaxed);\n"
+	                                         "}\n"
+	                                       : ""));
+	msl = std::move(out);
+	return true;
+}
 
 uint32_t MslResetLoopBudget(std::string& msl, uint32_t total) {
 	const std::string name(LoopBudgetName);
@@ -1597,9 +1873,205 @@ uint32_t MslVectorReads(std::string& msl) {
 	return rows;
 }
 
-uint32_t MslGroupPages(std::string& msl) {
+uint32_t MslVectorRows(std::string& msl) {
+	const std::string use = "using namespace metal;\n";
+	if (msl.find(use) == std::string::npos || msl.find("volatile device") != std::string::npos) return 0;
+	const TextLines text(msl);
+	const auto      word = [](std::string_view s) { return !s.empty() && (s[0] == '_' || std::isalpha(static_cast<unsigned char>(s[0]))) && std::ranges::all_of(s, WordChar); };
+	const auto      balanced = [](std::string_view s) {
+		int depth = 0;
+		for (const char c: s) {
+			depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+			if (depth < 0) return false;
+		}
+		return depth == 0;
+	};
+	const auto strip = [&](std::string_view s) {
+		while (s.size() >= 2 && s.front() == '(' && s.back() == ')' && balanced(s.substr(1, s.size() - 2))) s = s.substr(1, s.size() - 2);
+		return s;
+	};
+	// Whether `id` occurs in `s` as a whole token.
+	const auto uses = [](std::string_view s, std::string_view id) {
+		for (size_t at = s.find(id); at != std::string_view::npos; at = s.find(id, at + 1)) {
+			const bool before = at == 0 || !WordChar(s[at - 1]), after = at + id.size() >= s.size() || !WordChar(s[at + id.size()]);
+			if (before && after) return true;
+		}
+		return false;
+	};
+	struct Element {
+		std::string_view address, index, base, c; // _a, _i, X, c
+		uint32_t         offset = 0;
+		CheckedRead      read;
+	};
+	constexpr size_t ElementLines = 2 + CheckedReadLines;
+	//   uint _a = (X) + c;   or   uint _a = ((X) + 8u) + c;
+	//   uint _i = ((_a >= c) ? _a : 4294967295u) >> 2u;
+	//   <checked read of _i>
+	const auto parse = [&](size_t i, size_t indent, Element& e) {
+		const auto first = text.At(i, indent), second = text.At(i + 1, indent);
+		if (!first.starts_with("uint _") || !first.ends_with(";") || !second.starts_with("uint _") || !second.ends_with(";")) return false;
+		const auto eq = first.find(" = ");
+		if (eq == std::string_view::npos) return false;
+		e.address        = first.substr(5, eq - 5);
+		const auto value = first.substr(eq + 3, first.size() - eq - 4);
+		const auto plus  = value.rfind(" + ");
+		if (!word(e.address) || plus == std::string_view::npos) return false;
+		e.c       = value.substr(plus + 3);
+		auto base = value.substr(0, plus);
+		if (!word(e.c) || base.size() < 2 || base.front() != '(' || base.back() != ')' || !balanced(base.substr(1, base.size() - 2))) return false;
+		base     = base.substr(1, base.size() - 2);
+		e.offset = 0;
+		if (const auto inner = base.rfind(" + "); inner != std::string_view::npos && base.ends_with("u") && balanced(base.substr(0, inner))) {
+			const auto digits = base.substr(inner + 3, base.size() - inner - 4);
+			if (!digits.empty() && digits.size() <= 6 && std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
+				const auto rest = base.substr(0, inner);
+				if (word(rest) || (rest.size() >= 2 && rest.front() == '(' && rest.back() == ')' && balanced(rest.substr(1, rest.size() - 2)))) {
+					e.offset = 0;
+					for (const char c: digits) e.offset = e.offset * 10 + uint32_t(c - '0');
+					base = rest;
+				}
+			}
+		}
+		e.base = strip(base);
+		if (e.base.empty()) return false;
+		const auto eq2 = second.find(" = ");
+		if (eq2 == std::string_view::npos) return false;
+		e.index = second.substr(5, eq2 - 5);
+		const std::string a(e.address), c(e.c);
+		if (!word(e.index) || second.substr(eq2 + 3) != "((" + a + " >= " + c + ") ? " + a + " : 4294967295u) >> 2u;") return false;
+		return text.Read(i + 2, indent, e.read) && e.read.index == e.index;
+	};
+	uint32_t    rows = 0;
+	std::string out;
+	out.reserve(msl.size() + msl.size() / 4);
+	for (size_t i = 0; i < text.lines.size();) {
+		const auto           indent = text.Indent(i);
+		std::vector<Element> row;
+		for (Element e; row.size() < 4 && indent != std::string_view::npos && parse(i + row.size() * ElementLines, indent, e); e = {}) {
+			if (!row.empty()) {
+				const auto& f = row[0];
+				if (e.base != f.base || e.c != f.c || e.read.array != f.read.array || e.read.dwords != f.read.dwords || e.offset != f.offset + 4 * row.size()) break;
+			}
+			row.push_back(e);
+		}
+		// What every element evaluates again must not be something the row itself defines.
+		while (row.size() >= 2) {
+			bool clash = false;
+			for (const auto& e: row) {
+				for (const std::string_view own: {e.address, e.index, e.read.name}) {
+					clash = clash || uses(row[0].base, own) || uses(row[0].c, own) || uses(row[0].read.dwords, own) || uses(row[0].read.array, own);
+				}
+			}
+			if (!clash) break;
+			row.clear();
+		}
+		if (row.size() < 2) {
+			out.append(text.lines[i]).append("\n");
+			i++;
+			continue;
+		}
+		const std::string pad(indent, ' '), n = std::to_string(rows++), width = std::to_string(row.size());
+		const auto&       f = row[0];
+		for (size_t k = 0; k < row.size(); k++) { // the addresses and indices stay (something else may use them)
+			out.append(text.lines[i + k * ElementLines]).append("\n").append(text.lines[i + k * ElementLines + 1]).append("\n");
+		}
+		for (const auto& e: row) out += pad + "uint " + std::string(e.read.name) + ";\n";
+		out += pad + "if ((" + std::string(f.address) + " >= " + std::string(f.c) + ") && (" + std::string(f.address) + " <= 4294967279u) && ((" + std::string(f.index) +
+		       " + " + std::to_string(row.size() - 1) + "u) < " + std::string(f.read.dwords) + "))\n" + pad + "{\n";
+		out += pad + "    const uint" + width + " psm_vr" + n + " = psm_vrow" + width + "(&" + std::string(f.read.array) + "[" + std::string(f.index) + "]);\n";
+		for (size_t k = 0; k < row.size(); k++) out += pad + "    " + std::string(row[k].read.name) + " = psm_vr" + n + "[" + std::to_string(k) + "];\n";
+		out += pad + "}\n" + pad + "else\n" + pad + "{\n";
+		for (size_t k = 0; k < row.size(); k++) {
+			const size_t at = i + k * ElementLines + 2; // the read's declaration; its if / else stays as it was
+			for (size_t l = 1; l < CheckedReadLines; l++) out.append("    ").append(text.lines[at + l]).append("\n");
+		}
+		out += pad + "}\n";
+		i += row.size() * ElementLines;
+	}
+	if (rows == 0) return 0;
+	if (!out.empty() && msl.back() != '\n') out.pop_back();
+	std::string helper;
+	for (const char* space: {"const device", "constant"}) {
+		for (uint32_t w = 2; w <= 4; w++) {
+			const auto ws = std::to_string(w);
+			helper += std::string("static inline __attribute__((always_inline)) uint") + ws + " psm_vrow" + ws + "(" + space + " uint* p)\n{\n    return uint" + ws +
+			          "(*reinterpret_cast<" + space + " packed_uint" + ws + "*>(p));\n}\n";
+		}
+	}
+	out.insert(out.find(use) + use.size(), helper);
+	msl = std::move(out);
+	return rows;
+}
+
+bool MslBdaFast(std::string& msl) {
+	const std::string attr = "static __attribute__((noinline))\nulong ", name = "get_bda_pointer(";
+	const auto        at   = msl.find(attr + name);
+	if (at == std::string::npos) return false;
+	const size_t params_at = at + attr.size() + name.size();
+	const auto   sig_end   = msl.find(")\n{\n", params_at);
+	const auto   end       = sig_end == std::string::npos ? sig_end : msl.find("\n}\n", sig_end);
+	if (end == std::string::npos || msl.find('\n', params_at) < sig_end) return false;
+	// "ulong _678, device _78& bda_pagetable, device _19& fault_buffer"
+	const std::string        params = msl.substr(params_at, sig_end - params_at);
+	const std::string        body   = msl.substr(sig_end + 4, end - (sig_end + 4));
+	std::vector<std::string> p;
+	for (size_t from = 0;;) {
+		const auto comma = params.find(", ", from);
+		p.push_back(params.substr(from, comma == std::string::npos ? std::string::npos : comma - from));
+		if (comma == std::string::npos) break;
+		from = comma + 2;
+	}
+	const std::string table = "& bda_pagetable", fault = "& fault_buffer";
+	if (p.size() != 3 || !p[0].starts_with("ulong _") || !p[1].starts_with("device ") || !p[2].starts_with("device ") || !p[1].ends_with(table) || !p[2].ends_with(fault)) {
+		return false;
+	}
+	const std::string a = p[0].substr(6);
+	// The recompiler's helper as SPIRV-Cross writes it (names differ by module):
+	//   ulong _p = <a> >> 14ul;  bool _in = _p < 67108864ul;  uint _q = _in ? uint(_p) : 0u;  ulong _e = bda_pagetable._m0[_q];
+	//   ulong _f = _in ? _e : 0ul;  ulong _r;  if (_f == 0ul) { if (_in) { <fault bit> } _r = 0ul; } else { _r = _f + (<a> & 16383ul); }  return _r;
+	const TextLines t(body);
+	const auto      line = [&](size_t i) { return i < t.lines.size() ? std::string(t.lines[i]) : std::string(); };
+	const auto      def  = [](const std::string& l, const char* type, std::string& n, std::string& v) {
+        const std::string start = std::string("    ") + type + " ";
+        const auto        eq    = l.find(" = ");
+        if (!l.starts_with(start) || eq == std::string::npos || !l.ends_with(";")) return false;
+        n = l.substr(start.size(), eq - start.size());
+        v = l.substr(eq + 3, l.size() - eq - 4);
+        return true;
+	};
+	const auto number = [](const std::string& s) { // "16383ul"
+		return s.size() >= 3 && s.size() <= 22 && s.ends_with("ul") && std::ranges::all_of(s.substr(0, s.size() - 2), [](char c) { return c >= '0' && c <= '9'; });
+	};
+	std::string page, pv, in, iv, q, qv, e, ev, f, fv;
+	if (t.lines.size() != 19 || !def(line(0), "ulong", page, pv) || !def(line(1), "bool", in, iv) || !def(line(2), "uint", q, qv) || !def(line(3), "ulong", e, ev) ||
+	    !def(line(4), "ulong", f, fv) || !line(5).starts_with("    ulong _") || !line(5).ends_with(";")) {
+		return false;
+	}
+	const std::string r = line(5).substr(10, line(5).size() - 11), shift_s = a + " >> ", limit_s = page + " < ";
+	const std::string shift = pv.starts_with(shift_s) ? pv.substr(shift_s.size()) : "", limit = iv.starts_with(limit_s) ? iv.substr(limit_s.size()) : "";
+	const std::string hit = "        " + r + " = " + f + " + (" + a + " & ";
+	if (!number(shift) || !number(limit) || qv != in + " ? uint(" + page + ") : 0u" || ev != "bda_pagetable._m0[" + q + "]" || fv != in + " ? " + e + " : 0ul" ||
+	    line(6) != "    if (" + f + " == 0ul)" || line(8) != "        if (" + in + ")" || line(10).find("atomic_fetch_or_explicit(") == std::string::npos ||
+	    line(10).find("&fault_buffer._m0[") == std::string::npos || line(12) != "        " + r + " = 0ul;" || line(14) != "    else" || !line(16).starts_with(hit) ||
+	    !line(16).ends_with(");") || line(18) != "    return " + r + ";") {
+		return false;
+	}
+	const std::string mask = line(16).substr(hit.size(), line(16).size() - hit.size() - 2);
+	if (!number(mask)) return false;
+	const std::string tt = p[1].substr(0, p[1].size() - table.size()), ft = p[2].substr(0, p[2].size() - fault.size());
+	const std::string fast = "\nstatic inline __attribute__((always_inline))\nulong get_bda_pointer(ulong psm_a, " + tt + "& bda_pagetable, " + ft +
+	                         "& fault_buffer)\n{\n    const ulong psm_p = psm_a >> " + shift + ";\n    if (psm_p < " + limit +
+	                         ")\n    {\n        const ulong psm_e = bda_pagetable._m0[uint(psm_p)];\n        if (psm_e != 0ul) return psm_e + (psm_a & " + mask +
+	                         ");\n    }\n    return psm_bda_miss(psm_a, bda_pagetable, fault_buffer);\n}\n";
+	msl.insert(end + 3, fast);
+	msl.replace(at + attr.size(), name.size() - 1, "psm_bda_miss");
+	return true;
+}
+
+uint32_t MslGroupPages(std::string& msl, bool verify, bool behind_budget) {
 	constexpr uint32_t    PageBytes = 16384, MinReads = 3;
 	const std::string     call = " = get_bda_pointer(", table = ", (*spvDescriptorSet0.bda_pagetable), ";
+	if (msl.find(call) == std::string::npos) return 0;
 	std::vector<std::string> lines;
 	for (size_t pos = 0; pos < msl.size();) {
 		auto end = msl.find('\n', pos);
@@ -1608,77 +2080,248 @@ uint32_t MslGroupPages(std::string& msl) {
 		pos = end + 1;
 	}
 	struct Read {
-		size_t      line = 0, indent = 0;
-		std::string name, base, tail; // tail: ", <table>, <fault buffer>);"
+		size_t      line = 0, next = 0;
+		std::string name;
 		uint32_t    offset = 0;
 	};
-	// "ulong _1 = get_bda_pointer(<base> + 8ul, <table>, <fault buffer>);"
-	const auto parse = [&](size_t i, Read& r) {
-		const auto& line = lines[i];
-		r.indent         = line.find_first_not_of(' ');
-		if (r.indent == std::string::npos || line.compare(r.indent, 6, "ulong ") != 0) return false;
-		const auto at = line.find(call), end = line.find(table);
-		if (at == std::string::npos || end == std::string::npos || !line.ends_with(");")) return false;
-		r.line = i;
-		r.name = line.substr(r.indent + 6, at - r.indent - 6);
-		r.tail = line.substr(end);
-		r.base = line.substr(at + call.size(), end - at - call.size());
-		r.offset = 0;
-		const auto plus = r.base.rfind(" + ");
-		if (plus != std::string::npos && r.base.ends_with("ul")) {
-			const auto digits = r.base.substr(plus + 3, r.base.size() - plus - 5);
-			if (!digits.empty() && digits.size() < 6 && digits.find_first_not_of("0123456789") == std::string::npos) {
-				r.offset = static_cast<uint32_t>(std::strtoul(digits.c_str(), nullptr, 10));
-				r.base.resize(plus);
-				if (r.base.starts_with("(") && r.base.ends_with(")")) { // one pair around all of it
-					int    depth = 0;
-					size_t k     = 0;
-					for (; k < r.base.size(); k++) {
-						depth += r.base[k] == '(' ? 1 : r.base[k] == ')' ? -1 : 0;
-						if (depth == 0) break;
+	struct Run {
+		size_t      indent = 0;
+		std::string base, tail; // tail: ", <table>, <fault buffer>);"
+		std::vector<std::string_view> inputs; // views into the original lines
+		bool uses(std::string_view id) const { return std::ranges::find(inputs, id) != inputs.end(); }
+	};
+	const auto identifier = [](std::string_view s) {
+		return !s.empty() && !std::isdigit(static_cast<unsigned char>(s.front())) && std::ranges::all_of(s, WordChar);
+	};
+	// One operand before the offset. Keep its spelling for comparison and emission.
+	// Parse only pure integer expressions: no arbitrary calls, memory references,
+	// comma operators or side effects, even inside the outer parentheses.
+	const auto parse_base = [&](std::string_view s, Run& run) {
+		if (identifier(s)) {
+			run.inputs.push_back(s);
+			return true;
+		}
+		if (!s.starts_with('(') || !s.ends_with(')')) return false;
+		s = s.substr(1, s.size() - 2);
+		const auto take = [&](std::string_view token) {
+			if (!s.starts_with(token)) return false;
+			s.remove_prefix(token.size());
+			return true;
+		};
+		bool compound = false;
+		const auto expression = [&](auto& self, unsigned depth) -> bool {
+			if (depth > 32) return false;
+			for (;;) {
+				if (take("uint2(")) {
+					compound = true;
+					if (!self(self, depth + 1) || !take(", ") || !self(self, depth + 1) || !take(")")) return false;
+				} else if (take("as_type<ulong>(") || take("ulong(") || take("uint(")) {
+					compound = true;
+					if (!self(self, depth + 1) || !take(")")) return false;
+				} else if (take("(")) {
+					if (!self(self, depth + 1) || !take(")")) return false;
+				} else {
+					size_t n = 0;
+					while (n < s.size() && WordChar(s[n])) n++;
+					auto word = s.substr(0, n);
+					if (identifier(word)) {
+						run.inputs.push_back(word);
+					} else {
+						if (word.ends_with("ul")) word.remove_suffix(2);
+						else if (word.ends_with('u')) word.remove_suffix(1);
+						if (word.empty() || word.find_first_not_of("0123456789") != std::string_view::npos) return false;
 					}
-					if (k + 1 == r.base.size()) r.base = r.base.substr(1, r.base.size() - 2);
+					s.remove_prefix(n);
 				}
+				if (!take(" + ") && !take(" & ") && !take(" | ") && !take(" ^ ") && !take(" - ") &&
+				    !take(" * ") && !take(" << ") && !take(" >> ")) return true;
+				compound = true;
 			}
-		}
-		return true;
+		};
+		return expression(expression, 0) && s.empty() && compound && !run.inputs.empty();
 	};
-	// Whether a line keeps the reads before and after it in one straight run with the same base.
-	const auto passes = [&](const std::string& line, size_t indent, const std::string& base) {
+	// Accept only a direct scalar load into a new local. A cast alone could also make
+	// a writable pointer, and a call taking the address could retain it.
+	struct Load {
+		std::string_view type, name, address;
+	};
+	const auto parse_load = [&](std::string_view body) -> Load {
+		if (body.starts_with("const ")) body.remove_prefix(6);
+		const auto type = body.substr(0, body.find(' '));
+		if (type != "uint" && type != "int" && type != "float" && type != "ulong") return {};
+		const auto eq = body.find(" = ");
+		if (eq == std::string_view::npos || eq <= type.size()) return {};
+		const auto name = body.substr(type.size() + 1, eq - type.size() - 1);
+		if (!identifier(name)) return {};
+		auto rhs = body.substr(eq + 3);
+		if (!rhs.ends_with(';')) return {};
+		rhs.remove_suffix(1);
+		if (rhs.starts_with("(*") && rhs.ends_with(')')) rhs = rhs.substr(1, rhs.size() - 2);
+		if (rhs.starts_with('*')) {
+			rhs.remove_prefix(1);
+			if (rhs.starts_with('(') && rhs.ends_with(')')) rhs = rhs.substr(1, rhs.size() - 2);
+		} else if (rhs.ends_with("[0]") || rhs.ends_with("[0u]")) {
+			rhs = rhs.substr(0, rhs.rfind('['));
+		} else {
+			return {};
+		}
+		constexpr std::string_view cast = "reinterpret_cast<device ";
+		if (!rhs.starts_with(cast) || !rhs.ends_with(')')) return {};
+		rhs.remove_prefix(cast.size());
+		if (rhs.starts_with("const ")) rhs.remove_prefix(6);
+		if (!rhs.starts_with(type)) return {};
+		rhs.remove_prefix(type.size());
+		if (!rhs.starts_with("*>(")) return {};
+		const auto address = rhs.substr(3, rhs.size() - 4);
+		return identifier(address) ? Load{type, name, address} : Load{};
+	};
+	// Count whole tokens across the original shader, including uses after the run.
+	// Only the declaration, recognized loads and an optional matched guard may use the address.
+	struct Uses {
+		size_t mentions = 0, loads = 0;
+	};
+	std::unordered_map<std::string_view, Uses> uses;
+	std::vector<Load> loads(lines.size());
+	for (size_t i = 0; i < lines.size(); i++) {
+		const std::string_view line = lines[i];
 		const auto first = line.find_first_not_of(' ');
-		if (first == std::string::npos) return true;
-		if (first < indent) return false;
-		const auto body = std::string_view(line).substr(first);
-		for (const char* word: {"break;", "continue;", "return", "discard_fragment", "for (", "while (", "switch ("}) {
-			if (body.find(word) != std::string_view::npos) return false;
+		if (first == std::string_view::npos) continue;
+		loads[i] = parse_load(line.substr(first));
+		if (!loads[i].address.empty()) uses[loads[i].address].loads++;
+		for (size_t at = first; at < line.size();) {
+			if (!WordChar(line[at])) {
+				at++;
+				continue;
+			}
+			const auto start = at++;
+			while (at < line.size() && WordChar(line[at])) at++;
+			uses[line.substr(start, at - start)].mentions++;
 		}
-		if (body == "do") return false;
-		const auto name = body.substr(0, body.find_first_not_of("_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"));
-		const auto after = body.substr(name.size());
-		if (!name.empty() && !after.starts_with(" _")) { // not a declaration: something is assigned (or called)
-			for (size_t at = 0; (at = base.find(name, at)) != std::string::npos; at += name.size()) {
-				const bool start = at == 0 || !WordChar(base[at - 1]);
-				const bool stop  = at + name.size() >= base.size() || !WordChar(base[at + name.size()]);
-				if (start && stop) return false;
+	}
+	// Consume the whole guard or none of it, including on the last lookup.
+	// The only assignments allowed are the emitter's copy/zero pair to a uint
+	// declared immediately before the if. No writes to existing locals or memory.
+	const auto guard = [&](const Run& run, Read& r, size_t count) {
+		size_t i = r.next;
+		const auto at = [&](size_t indent) -> std::string_view {
+			if (i >= lines.size() || lines[i].find_first_not_of(' ') != indent) return {};
+			return std::string_view(lines[i]).substr(indent);
+		};
+		const auto take = [&](std::string_view body, size_t indent) {
+			if (at(indent) != body) return false;
+			i++;
+			return true;
+		};
+		const auto pad = run.indent, inner = pad + 4;
+		std::string result;
+		const auto decl = at(pad);
+		if (decl.starts_with("uint ") && decl.ends_with(';')) {
+			result = decl.substr(5, decl.size() - 6);
+			if (!identifier(result) || run.uses(result) || count != 1) return false;
+			i++;
+		}
+		if (!take("if (" + r.name + " != 0ul)", pad) || !take("{", pad)) return false;
+		// All the address's loads must be inside this block.
+		for (size_t n = 0; n < count; n++) {
+			if (at(inner).empty()) return false;
+			const auto& load = loads[i++];
+			if (load.address != r.name || run.uses(load.name)) return false;
+			if (!result.empty()) {
+				if (load.type != "uint" || load.name == result || !take(result + " = " + std::string(load.name) + ";", inner)) return false;
 			}
 		}
+		if (!take("}", pad)) return false;
+		if (!result.empty()) {
+			if (!take("else", pad) || !take("{", pad) || !take(result + " = 0u;", inner) || !take("}", pad)) return false;
+		} else if (at(pad).starts_with("else")) {
+			return false;
+		}
+		r.next = i;
 		return true;
 	};
+	// "ulong _1 = get_bda_pointer(base + 8ul, <table>, <fault buffer>);"
+	const auto parse = [&](size_t i, Run& run, Read& r) {
+		const std::string_view line = lines[i];
+		const auto indent = line.find_first_not_of(' ');
+		if (indent == std::string_view::npos || !line.substr(indent).starts_with("ulong ") || !line.ends_with(");")) return false;
+		const auto at = line.find(call, indent + 6), end = line.find(table);
+		if (at == std::string_view::npos || end == std::string_view::npos || end <= at + call.size()) return false;
+		const auto name = line.substr(indent + 6, at - indent - 6);
+		if (!identifier(name)) return false;
+		const auto& use = uses.at(name);
+		if (use.loads == 0) return false;
+
+		const auto expr = line.substr(at + call.size(), end - at - call.size());
+		const auto plus = expr.rfind(" + ");
+		if (plus == std::string_view::npos || !expr.ends_with("ul")) return false;
+		const auto digits = expr.substr(plus + 3, expr.size() - plus - 5);
+		if (digits.empty() || digits.size() > 5 || (digits.size() > 1 && digits.front() == '0') ||
+		    digits.find_first_not_of("0123456789") != std::string_view::npos) return false;
+
+		const auto base = expr.substr(0, plus), tail = line.substr(end);
+		if (run.base.empty()) {
+			if (!parse_base(base, run)) return false;
+			// The repeated tail must not hide another expression or a second statement.
+			auto fault = line.substr(end + table.size(), line.size() - end - table.size() - 2);
+			if (fault.starts_with("(*") && fault.ends_with(')')) fault = fault.substr(2, fault.size() - 3);
+			constexpr std::string_view set = "spvDescriptorSet0.";
+			if (fault.starts_with(set)) fault.remove_prefix(set.size());
+			else run.inputs.push_back(fault);
+			if (!identifier(fault)) return false;
+			run.inputs.push_back("spvDescriptorSet0");
+			run.indent = indent;
+			run.base   = base;
+			run.tail   = tail;
+		} else if (indent != run.indent || base != run.base || tail != run.tail) {
+			return false;
+		}
+		if (run.uses(name)) return false;
+
+		r.line   = i;
+		r.next   = i + 1;
+		r.name   = name;
+		r.offset = 0;
+		for (char digit: digits) r.offset = r.offset * 10 + (digit - '0');
+		return use.mentions == use.loads + 1 || (use.mentions == use.loads + 2 && guard(run, r, use.loads));
+	};
+	// Outside a matched guard, only blanks and direct loads may separate lookups.
+	// Neither the declaration nor the cast may refer to a base operand.
+	const auto passes = [&](size_t i, const Run& run) {
+		const auto& line = lines[i];
+		const auto indent = line.find_first_not_of(' ');
+		if (indent == std::string::npos) return true;
+		const auto& load = loads[i];
+		return indent == run.indent && !load.address.empty() && !run.uses(load.name) && !run.uses(load.address);
+	};
+	// verify / strict: only reads of the entry point behind its budget's line (where MslLoopCount declares psm_pages_checked).
+	size_t from = 0;
+	if (verify || behind_budget) {
+		from = lines.size();
+		for (size_t i = 0, main = lines.size(); i < lines.size(); i++) {
+			if (main == lines.size() && lines[i].find(" main0(") != std::string::npos) main = i;
+			if (main != lines.size() && lines[i].starts_with("    uint psm_budget = ")) {
+				from = i + 1;
+				break;
+			}
+		}
+	}
 	uint32_t                                             groups = 0;
 	std::unordered_map<size_t, std::vector<std::string>> before;
 	std::unordered_map<size_t, std::string>              changed;
 	for (size_t i = 0; i < lines.size(); i++) {
+		Run  run;
 		Read first;
-		if (changed.contains(i) || !parse(i, first)) continue;
+		if (i < from || changed.contains(i) || !parse(i, run, first)) continue;
 		std::vector<Read> reads {first};
-		for (size_t j = i + 1; j < lines.size(); j++) {
+		for (size_t j = first.next; j < lines.size() && !changed.contains(j);) {
 			Read next;
-			if (parse(j, next)) {
-				if (next.indent == first.indent && next.base == first.base && next.tail == first.tail && !changed.contains(j)) reads.push_back(next);
-				if (next.indent < first.indent) break;
-				continue;
+			if (parse(j, run, next)) {
+				j = next.next;
+				reads.push_back(std::move(next));
+			} else {
+				if (!passes(j, run)) break;
+				j++;
 			}
-			if (!passes(lines[j], first.indent, first.base)) break;
 		}
 		uint32_t low = first.offset, high = first.offset;
 		for (const auto& r: reads) {
@@ -1686,20 +2329,21 @@ uint32_t MslGroupPages(std::string& msl) {
 			high = std::max(high, r.offset);
 		}
 		if (reads.size() < MinReads || high - low >= PageBytes) continue;
-		const auto n = std::to_string(groups++), pad = std::string(first.indent, ' '), span = std::to_string(high - low);
+		const auto n = std::to_string(groups++), pad = std::string(run.indent, ' '), span = std::to_string(high - low);
 		before[i] = {
-		    pad + "const ulong psm_lo" + n + " = (" + first.base + ") + " + std::to_string(low) + "ul;",
-		    pad + "const ulong psm_first" + n + call + "psm_lo" + n + first.tail,
+		    pad + "const ulong psm_lo" + n + " = (" + run.base + ") + " + std::to_string(low) + "ul;",
+		    pad + "const ulong psm_first" + n + call + "psm_lo" + n + run.tail,
 		    pad + "ulong psm_last" + n + " = psm_first" + n + ";",
 		    pad + "if ((uint(psm_lo" + n + ") & 16383u) + " + span + "u > 16383u)",
 		    pad + "{",
-		    pad + "    const ulong psm_end" + n + call + "psm_lo" + n + " + " + span + "ul" + first.tail,
+		    pad + "    const ulong psm_end" + n + call + "psm_lo" + n + " + " + span + "ul" + run.tail,
 		    pad + "    psm_last" + n + " = psm_end" + n + " != 0ul ? psm_end" + n + " - " + span + "ul : 0ul;",
 		    pad + "}",
 		};
 		for (const auto& r: reads) {
-			changed[r.line] = pad + "ulong " + r.name + " = psm_in_page(psm_first" + n + ", psm_last" + n + ", uint(psm_lo" + n + ") & 16383u, " +
-			                  std::to_string(r.offset - low) + "u);";
+			const auto grouped = "psm_in_page(psm_first" + n + ", psm_last" + n + ", uint(psm_lo" + n + ") & 16383u, " + std::to_string(r.offset - low) + "u)";
+			changed[r.line]    = verify ? lines[r.line] + "\n" + pad + "psm_pages_checked += psm_page_check(psm_loop_hits, " + r.name + ", " + grouped + ");"
+			                            : pad + "ulong " + r.name + " = " + grouped + ";";
 		}
 	}
 	const std::string use = "using namespace metal;\n";
@@ -1718,7 +2362,12 @@ uint32_t MslGroupPages(std::string& msl) {
 	out.insert(out.find(use) + use.size(),
 	           "static inline __attribute__((always_inline)) ulong psm_in_page(ulong first, ulong last, uint offset, uint d)\n"
 	           "{\n    const ulong page = offset + d < 16384u ? first : last;\n"
-	           "    return page != 0ul ? page + ulong(d) : 0ul;\n}\n");
+	           "    return page != 0ul ? page + ulong(d) : 0ul;\n}\n" +
+	               std::string(verify ? "static inline __attribute__((always_inline)) uint psm_page_check(device atomic_uint* hits, ulong own, ulong grouped)\n"
+	                                    "{\n"
+	                                    "    if (own != grouped) atomic_fetch_or_explicit(hits + 3, 0x80000000u, memory_order_relaxed);\n"
+	                                    "    return 1u;\n}\n"
+	                                  : ""));
 	msl = std::move(out);
 	return groups;
 }
@@ -2169,6 +2818,76 @@ std::string LatePrimitiveValue(const std::string& msl, const std::string& name) 
 
 } // namespace
 
+bool MeshEntrySizesOn() { // NPS5_PSM_MESH_ENTRY_SIZES (default off; PPSA03671 profile row)
+	static const bool on = [] {
+		const char* value = std::getenv("NPS5_PSM_MESH_ENTRY_SIZES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+uint32_t MslDeclareEntrySizes(std::string& msl, std::span<const std::pair<std::string, uint32_t>> sizes) {
+	const auto main_at = msl.find(" main0(");
+	const auto body    = main_at == std::string::npos ? main_at : msl.find("\n{\n", main_at);
+	if (body == std::string::npos) return 0;
+	const auto used_as_word = [&](const std::string& name, size_t from, size_t to) {
+		for (size_t at = from; (at = msl.find(name, at)) != std::string::npos && at < to; at += name.size()) {
+			const bool start = at == 0 || (!WordChar(msl[at - 1]) && msl[at - 1] != '.');
+			const bool end   = at + name.size() >= msl.size() || !WordChar(msl[at + name.size()]);
+			if (start && end) return true;
+		}
+		return false;
+	};
+	std::string lines;
+	uint32_t    added = 0;
+	for (const auto& [name, slot]: sizes) {
+		if (name.empty() || used_as_word(name, main_at, body) ||                  // a parameter of the entry
+		    msl.find("constant uint* " + name + " = ", body) != std::string::npos || // declared in its body
+		    !used_as_word(name, body, msl.size())) {
+			continue;
+		}
+		lines += "    constant uint* " + name + " = &spvDescriptorSet0.spvBufferSizeConstants[" + std::to_string(slot) + "];\n";
+		added++;
+	}
+	msl.insert(body + 3, lines);
+	return added;
+}
+
+bool MslMeshClipDistance(std::string& msl) {
+	// SPIRV-Cross declares a mesh output's per-vertex block member with the array's own dimensions in front
+	// ("float gl_ClipDistance [[clip_distance]] [32][1];": vertices, then distances), which Metal refuses, and it
+	// leaves the member out of the copy into the vertex. One vertex's member is the distances alone.
+	static const std::string Mark = " [[clip_distance]] [";
+	const auto               block = msl.find("struct spvPerVertex");
+	const auto               open  = block != std::string::npos ? msl.find("\n{\n", block) : block;
+	const auto               close = open != std::string::npos ? msl.find("\n};", open) : open;
+	if (close == std::string::npos) return false;
+	const auto mark = msl.find(Mark, open);
+	if (mark == std::string::npos || mark > close) return false;
+	const auto line = msl.rfind('\n', mark) + 1, eol = msl.find('\n', mark);
+	const auto name_end = mark, name_begin = msl.rfind(' ', name_end - 1) + 1;
+	const auto first = mark + Mark.size();
+	const auto vertices_end = msl.find_first_not_of("0123456789", first);
+	if (name_begin <= line + 6 || msl.compare(line, name_begin - line, "    float ") != 0 || vertices_end == first ||
+	    vertices_end == std::string::npos || msl.compare(vertices_end, 2, "][") != 0) {
+		return false;
+	}
+	const auto count_begin = vertices_end + 2;
+	const auto count_end   = msl.find_first_not_of("0123456789", count_begin);
+	if (count_end == count_begin || count_end == std::string::npos || msl.compare(count_end, 2, "];") != 0 || count_end + 2 != eol) {
+		return false;
+	}
+	const auto name  = msl.substr(name_begin, name_end - name_begin);
+	const auto count = msl.substr(count_begin, count_end - count_begin);
+	static const std::string Make = "        spvPerVertex spvV = {};\n";
+	const auto               make = msl.find(Make, close);
+	if (make == std::string::npos || msl.find("spvV." + name, make) != std::string::npos) return false; // (a copy is there)
+	// (the copy goes in first: it is after the declaration)
+	msl.insert(make + Make.size(), "        for (uint spvC = 0u; spvC < " + count + "u; spvC++) spvV." + name + "[spvC] = " + name + "[spvVI][spvC];\n");
+	msl.erase(first, count_begin - first);
+	return true;
+}
+
 bool MslFitMesh(std::string& msl, uint32_t pixel_inputs) {
 	std::vector<Member> vertex, primitive;
 	size_t              begin = 0, end = 0;
@@ -2216,6 +2935,57 @@ bool MslFitMesh(std::string& msl, uint32_t pixel_inputs) {
 	}
 	if (changed) {
 		msl = std::move(text);
+	}
+	return changed;
+}
+
+bool MslCallNodeTest(std::string& msl) {
+	const std::string inlined = "static inline __attribute__((always_inline))\nuint4 bvh_node_test(";
+	const auto        at      = msl.find(inlined);
+	if (at == std::string::npos) return false;
+	msl.replace(at, inlined.size(), "static __attribute__((noinline))\nuint4 bvh_node_test(");
+	return true;
+}
+
+// ShaderFlagNoDepthExport: the text's depth export becomes a local that nothing reads. (SPIRV-Cross's
+// mask_stage_output_by_builtin left the guest texts' writes to an undeclared gl_FragDepth: wv120.) True: there was one.
+bool MslDropDepthExport(std::string& msl) {
+	const auto member = msl.find("    float gl_FragDepth [[depth(");
+	if (member == std::string::npos) return false;
+	const auto end = msl.find('\n', member);
+	if (end == std::string::npos) return false;
+	msl.erase(member, end + 1 - member);
+	const std::string decl = "main0_out out = {};";
+	if (const auto at = msl.find(decl); at != std::string::npos) msl.insert(at + decl.size(), "\n    float psm_frag_depth = 0.0;");
+	const std::string use = "out.gl_FragDepth";
+	for (size_t at = msl.find(use); at != std::string::npos; at = msl.find(use, at)) {
+		msl.replace(at, use.size(), "psm_frag_depth");
+	}
+	return true;
+}
+
+uint32_t MslCallHelpers(std::string& msl, size_t min_bytes) {
+	if (msl.size() < min_bytes) return 0;
+	const std::string inlined = "static inline __attribute__((always_inline))\n", called = "static __attribute__((noinline))\n";
+	const auto        helper  = [](std::string_view name) {
+                return name == "get_bda_pointer" || name == "bda_read_dword" || name == "psm_ptr_table" || name == "bvh_node_test" || name.starts_with("indirect_");
+	};
+	uint32_t changed = 0;
+	for (size_t at = 0; (at = msl.find(inlined, at)) != std::string::npos;) {
+		// "<type> <name>(" on the next line
+		const size_t line = at + inlined.size(), open = msl.find('(', line), eol = msl.find('\n', line);
+		if (open == std::string::npos || open > eol) {
+			at = line;
+			continue;
+		}
+		const size_t space = msl.rfind(' ', open);
+		if (space == std::string::npos || space < line || !helper(std::string_view(msl).substr(space + 1, open - space - 1))) {
+			at = line;
+			continue;
+		}
+		msl.replace(at, inlined.size(), called);
+		at += called.size();
+		changed++;
 	}
 	return changed;
 }
@@ -2361,11 +3131,13 @@ std::vector<uint8_t> EncodeReflection(const ShaderReflection& refl) {
 		Put(out, b.slot);
 		Put(out, b.count);
 	}
+	if (refl.loop_words != 0) Put(out, refl.loop_words); // (after all the rest: caches made without it read the same)
 	return out;
 }
 
 bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
 	Reader r {bytes};
+	refl.loop_words = 0;
 	VisitPlain(refl, [&](auto& v) { r.Get(v); });
 	uint32_t count = 0;
 	r.Get(count);
@@ -2377,6 +3149,7 @@ bool DecodeReflection(std::span<const uint8_t> bytes, ShaderReflection& refl) {
 		r.Get(b.slot);
 		r.Get(b.count);
 	}
+	if (r.ok && r.at + sizeof(uint32_t) == bytes.size()) r.Get(refl.loop_words);
 	return r.ok && r.at == bytes.size();
 }
 

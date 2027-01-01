@@ -65,6 +65,11 @@ void NoteLeftOut() noexcept {
 	g_left_out.store(true, std::memory_order_relaxed);
 }
 
+bool Waits() noexcept {
+	static const bool waits = EnvBool("NPS5_PSM_LODSTATS_WAIT", false) || EnvInt("NPS5_PSM_PIPE_WAIT_MS", 0) < 0;
+	return waits;
+}
+
 bool CountClamped() noexcept {
 	static const bool clamped = Format::ParseCountClamped(std::getenv("KYTY_LOD_STATS_COUNT"));
 	return clamped;
@@ -78,8 +83,9 @@ uint64_t CounterAddress() {
 } // namespace Psm::LodStats
 
 // GET_LOD_STATS at this point of the stream. An empty one (no buffer, no reset) only asks.
-void LodStatsCounter::Report(uint64_t destination, uint32_t size, uint32_t control) {
-	using namespace Psm;
+void LodStatsCounter::Report(uint64_t destination, uint32_t size, uint32_t control) { Psm::LodReport(destination, size, control); }
+
+void Psm::LodReport(uint64_t destination, uint32_t size, uint32_t control) {
 	if (!LodStats::Enabled()) {
 		static bool logged = false;
 		if (!logged) {

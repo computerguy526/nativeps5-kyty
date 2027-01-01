@@ -8,12 +8,31 @@
 // for one is waiting for all before it. A loose one, a compute encoder that waits only for what it needs, says
 // nothing of the strict ones before it; it is behind the loose ones before it. A strict one is behind those, too.
 
+#include "graphics/psm/psm.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
+
+// NPS5_PSM_WAIT_ORDER=1 (default off): a wait of the stream that the command processor passed on a label whose GPU
+// work has not completed (NPS5_PSM_LABELS=auto/split: the label's pending value) orders what follows it. On the console
+// the work before the label has finished when the wait passes; here it is only recorded, and a render pass's vertex
+// stages wait for nothing they are not told of: they run while the kernels recorded before the wait still do, and read
+// through pointers what those kernels write (lists, skinned vertices, per-draw records of fresh memory): offsets that
+// nothing wrote yet, a GPU address fault. With completion labels the command processor itself waited there.
+// The rule: every pass begun after such a wait has all its stages wait for all encoders before it, until the GPU has
+// completed the encoders that were recorded when the wait passed. Encoders are numbered as they begin, from 1.
+struct WaitOrder {
+	uint64_t mark = 0; // the newest encoder recorded before a passed wait's successors (0: none)
+
+	// The first pass after a passed wait begins as `encoder`.
+	void Passed(uint64_t encoder) noexcept { mark = std::max(mark, encoder == 0 ? 0 : encoder - 1u); }
+	// Whether a pass that begins now waits with all its stages; done: the newest encoder the GPU has completed.
+	[[nodiscard]] bool Needs(uint64_t done) const noexcept { return mark > done; }
+};
 
 // The newest strict and the newest loose encoder of some, 0: none.
 struct Mark {
@@ -36,6 +55,9 @@ public:
 	static constexpr uint64_t Slots    = uint64_t {1} << 18u;
 	static constexpr uint64_t Most     = uint64_t {64} << 20u; // a larger range counts as everything
 
+	explicit WriteMarks(bool hierarchy = EnvBool("NPS5_PSM_WRITEMARKS_HIER", false))
+	    : m_groups(hierarchy ? GroupCount : 0) {}
+
 	// [lo, hi) is touched by encoder `mark`.
 	void Note(uint64_t lo, uint64_t hi, uint64_t mark, bool loose = false) {
 		if (hi <= lo) {
@@ -55,6 +77,12 @@ public:
 		for (uint64_t page = lo >> PageBits; page <= (hi - 1) >> PageBits; page++) {
 			auto& slot = m_pages[page % Slots];
 			slot       = std::max(slot, value);
+		}
+		if (!m_groups.empty()) {
+			const auto last = ((hi - 1) >> PageBits) / GroupPages;
+			for (auto g = (lo >> PageBits) / GroupPages; g <= last; g++) {
+				m_groups[g % GroupCount].dirty = true;
+			}
 		}
 	}
 	// Somewhere, nobody knows where.
@@ -81,6 +109,24 @@ private:
 		bool     loose = false;
 	};
 
+	// Each aligned 256 KiB group summarizes exactly the same aliased page slots as Scan.
+	// A strict write can remove the last loose mark (and vice versa), so rebuild touched
+	// groups from the winning page values on demand. Untouched groups start empty.
+	static constexpr uint64_t GroupPages = 64, GroupCount = Slots / GroupPages;
+	struct Group {
+		uint32_t strict = 0, loose = 0; // page values have 31 bits of serial
+		bool     all = false, dirty = false;
+	};
+
+	void Scan(uint64_t first, uint64_t end, Mark& marks, bool& all) const {
+		for (auto page = first; page < end; page++) {
+			const auto value = m_pages[page % Slots];
+			auto&      mark  = (value & 1u) != 0 ? marks.loose : marks.strict;
+			mark             = std::max<uint64_t>(mark, value >> 1u);
+			all &= value != 0;
+		}
+	}
+
 	const Known_& Ask(uint64_t lo, uint64_t hi) {
 		// Draws bind the same ranges again and again.
 		auto& known = m_known[((lo >> 4u) ^ (lo >> 13u) ^ hi) % m_known.size()];
@@ -96,16 +142,29 @@ private:
 			known.all         = false;
 			return known;
 		}
-		for (uint64_t page = lo >> PageBits; page <= (hi - 1) >> PageBits; page++) {
-			const auto value = m_pages[page % Slots];
-			auto&      mark  = (value & 1u) != 0 ? known.mark.loose : known.mark.strict;
-			mark             = std::max<uint64_t>(mark, value >> 1u);
-			known.all &= value != 0;
+		auto       page = lo >> PageBits;
+		const auto end  = ((hi - 1) >> PageBits) + 1u;
+		if (!m_groups.empty() && end - page >= GroupPages) {
+			const auto aligned = (page + GroupPages - 1) / GroupPages * GroupPages;
+			Scan(page, aligned, known.mark, known.all);
+			for (page = aligned; page + GroupPages <= end; page += GroupPages) {
+				auto& group = m_groups[(page % Slots) / GroupPages];
+				if (group.dirty) {
+					Mark marks;
+					bool all = true;
+					Scan(page, page + GroupPages, marks, all);
+					group = {static_cast<uint32_t>(marks.strict), static_cast<uint32_t>(marks.loose), all, false};
+				}
+				known.mark.Take({group.strict, group.loose});
+				known.all &= group.all;
+			}
 		}
+		Scan(page, end, known.mark, known.all);
 		return known;
 	}
 
 	std::vector<uint32_t>    m_pages = std::vector<uint32_t>(Slots); // mark << 1 | loose
+	std::vector<Group>       m_groups;
 	std::array<Known_, 1024> m_known {};
 	std::array<Noted, 1024>  m_noted {};
 	Mark                     m_wide;

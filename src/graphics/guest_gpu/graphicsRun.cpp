@@ -1,4 +1,10 @@
+#if defined(KEEL_GPU)
+#include "keel/cp.h"            // KEEL_CP_WAIT_ASK: psm's run-on question goes to the Keel scheduler
+#include "keel/cp/shadow_tap.h" // KEEL_CP=2: the live shadow tap (src/keel/cp/shadow_kyty.cpp)
+#include "keel/threads.h"
+#endif
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "keel/host/frame_qos.h"
 
 #include "common/assert.h"
 #include "common/cpuPlacement.h"
@@ -96,10 +102,25 @@
 #include "compat/arm64/nps5Arm64Intrin.h" // nps5: _mm_pause
 #endif
 #if defined(KYTY_PSM)
+#include "graphics/psm/psm_runon.h"
 #include "graphics/psm/psm_stage.h"
+#include "keel/stall.h"
 #endif
 
 namespace Libs::Graphics {
+
+// KEEL_CP=2 (shadow tap): the front must parse serially like the verifier's reference does (no front-served decisions, ReadCheck ops).
+[[nodiscard]] static inline bool KeelShadowActive() noexcept {
+#if defined(KEEL_GPU)
+	return Keel::Cp::ShadowTap::Active();
+#else
+	return false;
+#endif
+}
+[[nodiscard]] static inline bool CpSerialParse() noexcept {
+	return CpSeq::VerifyMode() != 0 || KeelShadowActive();
+}
+
 
 // psm (direct Metal): draws may be queued for its draw stage; anything else this thread does with
 // the renderer waits for them first (psm_stage.h).
@@ -213,7 +234,14 @@ static bool CondExecLogEnabled(); // sarosnormals (defined at ExecCondExec)
 #if defined(KYTY_PSM)
 namespace Psm { // psm_pointer_reads.h: stores through guest pointers that a CPU read may be ahead of
 void BeforeCpRead(uint64_t address, uint64_t size);
+void AfterCpRead(uint64_t address, const void* bytes, uint64_t size); // NPS5_PSM_READ_WATCH (psm_read_watch.h)
 bool PointerMayWrite(uint64_t address) noexcept;
+namespace Compute { // psm_indirect_threads.h: NPS5_PSM_INDIRECT_THREADS, per record (=2: only a writer in the open tick)
+bool IndirectThreadsOnGpuAt(uint64_t address, uint64_t size) noexcept;
+} // namespace Compute
+namespace Memory { // psm_memory.h
+void LogGuestWrite(const char* what, uint64_t address, uint64_t size);
+} // namespace Memory
 namespace Sync { // psm_sync.h
 const uint8_t* SnapshotGds(uint32_t dw_offset, uint32_t dw_count);
 void           ReleaseGds(const uint8_t* data) noexcept;
@@ -226,7 +254,11 @@ bool           TraceOn() noexcept; // NPS5_PSM_CP_TRACE
 void           Trace(const char* format, ...) __attribute__((format(printf, 1, 2)));
 uint64_t       CurrentTick() noexcept;
 uint64_t       KnownGpuTick() noexcept;
+void           NoteWaitPassedAhead() noexcept; // NPS5_PSM_WAIT_ORDER
 } // namespace Sync
+namespace Labels { // psm_labels.h
+void NoteWait(uint64_t address) noexcept;
+} // namespace Labels
 } // namespace Psm
 #endif
 
@@ -237,6 +269,9 @@ void ReadGuestForCp(uint64_t vaddr, uint64_t size, void* dst) {
 	Psm::BeforeCpRead(vaddr, size);
 #endif
 	ReadGuestNow(vaddr, size, dst);
+#if defined(KYTY_PSM)
+	Psm::AfterCpRead(vaddr, dst, size);
+#endif
 }
 
 static void ReadGuestNow(uint64_t vaddr, uint64_t size, void* dst) {
@@ -855,6 +890,33 @@ bool GuestGpu::HasRunnableComputeWork() {
 	return false;
 }
 
+#if defined(KYTY_PSM)
+bool GuestGpu::CanGoOn(uint64_t& progress) {
+	progress = m_progress;
+	Common::LockGuard lock(m_queue_mutex);
+	if (!m_commands.empty()) {
+		return true;
+	}
+	for (const auto& queue: m_queues) {
+		if (!queue.empty() &&
+		    Psm::CanRun({.waiting = true, .stopped = queue.front().blocked, .fenced = !FrameFencePassed(queue.front())})) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Psm::QueuesCanGoOn(uint64_t& progress) {
+#if defined(KEEL_GPU)
+	// KEEL_CP_WAIT_ASK (keeldrain 12-14): the Keel CP's recorder asks (Kyty's GPU thread does not run then); off: as before (false).
+	if (Keel::Cp::RunOnWanted()) {
+		return Keel::Cp::CanGoOn(&progress);
+	}
+#endif
+	return g_gpu_thread && g_gpu_state != nullptr && g_gpu_state->CanGoOn(progress);
+}
+#endif
+
 // KYTY_FRAME_FENCE=0 lets a submission admitted after sceAgcSuspendPoint (bounded Done) start
 // while submissions admitted before that Done are still pending on other queues. By default the
 // CP scheduler holds it until they have completed, which keeps the cross-queue frame order the
@@ -902,6 +964,9 @@ void GuestGpu::RemoveDeferredLabel(uint64_t address, uint64_t tick) {
 		                                return label.address == address && label.tick == tick;
 	                                });
 	EXIT_IF(found == m_deferred_labels.end());
+#if defined(KYTY_PSM)
+	Psm::Memory::LogGuestWrite("a label of finished work", address, found->size); // (written just now)
+#endif
 	m_deferred_labels.erase(found);
 	HangWatchdog::NoteEvent(address, "deferred-label", tick, INT16_MIN, false, 0, 0, true);
 	m_deferred_label_count.store(static_cast<uint32_t>(m_deferred_labels.size()),
@@ -2027,6 +2092,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	    ReadDecision(CpDecide::SiteWait, reinterpret_cast<uint64_t>(addr), sizeof(T), &value);
 	bool        passed = TestWaitRegMemValue(value, ref, mask, func);
 #if defined(KYTY_PSM)
+	Psm::Labels::NoteWait(reinterpret_cast<uint64_t>(addr)); // NPS5_PSM_LABEL_WAITED (off: nothing)
 	[[maybe_unused]] const T memory = value; // (before a pending label's value takes its place)
 	// psm (direct Metal, zero-copy guest memory), split labels: a pending label value is newer
 	// than guest memory. A reset that is still on the GPU timeline leaves the old "done" value of
@@ -2040,6 +2106,7 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 			if (passed) {
 				g_gpu_state->NoteCpVisibleLabelsWaited(reinterpret_cast<uint64_t>(addr),
 				                                       sizeof(T));
+				Psm::Sync::NoteWaitPassedAhead(); // the label's work is only recorded so far
 			}
 			value = pending;
 		}
@@ -2052,6 +2119,9 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 		passed = TestWaitRegMemValue(value, ref, mask, func);
 		if (passed) {
 			g_gpu_state->NoteCpVisibleLabelsWaited(reinterpret_cast<uint64_t>(addr), sizeof(T));
+#if defined(KYTY_PSM)
+			Psm::Sync::NoteWaitPassedAhead(); // the label's work is only recorded so far
+#endif
 		}
 		LogCpAddress(passed ? "wait-overlay" : "wait-overlay-fail", op.addr,
 		             static_cast<uint64_t>(value), sizeof(T), queue);
@@ -2101,6 +2171,23 @@ CpSeq::Result CommandProcessor::ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& o
 	else
 		HangWatchdog::NoteQueueWait(queue, "WAIT_REG_MEM", op.addr, op.ref, value, op.mask, op.func,
 		                            op.size);
+#if defined(KYTY_PSM)
+	// KEEL_STALL_WATCH: one registered wait from the first failed evaluation to the pass (the queue retries the same packet).
+	if (passed || m_stall_addr != op.addr) [[likely]] {
+		if (m_stall_slot >= 0) [[unlikely]] {
+			Keel::Stall::End(m_stall_slot);
+			m_stall_slot = -1;
+		}
+		m_stall_addr = 0;
+	}
+	if (!passed && m_stall_slot < 0 && Keel::Stall::On()) [[unlikely]] {
+		m_stall_slot = Keel::Stall::Begin(Keel::Stall::Site::LabelKyty, op.addr, op.ref);
+		m_stall_addr = op.addr;
+	}
+	if (!passed && m_stall_slot >= 0 && g_gpu_state != nullptr) [[unlikely]] {
+		Keel::Stall::SetOwed(m_stall_slot, g_gpu_state->DeferredLabelTick(op.addr, sizeof(T)));
+	}
+#endif
 	if (HangTrace::CpTraceEnabled()) {
 		// One row per wait: the first failed evaluation, and the pass (aux = failed retries).
 		struct WaitTrace {
@@ -2574,6 +2661,10 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	// The command processor is the frame-rate limit; keep it ahead of guest spin loops.
 	Common::RaiseCurrentThreadPriority();
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::CommandProcessor); // KEEL_QOS_TABLE=1 only
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Recorder1, nullptr); // KEEL_QOS_ROLES=1 only; 0 touches nothing
+#endif
 	// KYTY_CPU_RESERVE: its own physical core.
 	Common::PlaceCurrentThread(Common::ThreadRole::Cp);
 	// KYTY_CP_GAP_STATS (drawPrep/cpGaps.h): this thread's time by cause.
@@ -2782,6 +2873,7 @@ void GuestGpu::ThreadRun(void* data) {
 				DrawRun::NoteForeignActivity("service command");
 			}
 			spin_deadline = 0;
+			gpu->m_progress++;
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
@@ -2850,6 +2942,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 		if (complete || submission.slice_progress) {
 			spin_deadline = 0;
+			gpu->m_progress++;
 		}
 #if defined(KYTY_PSM)
 		const uint64_t gpu_tick =
@@ -3158,6 +3251,11 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		execution.m_stream_id    = ++m_next_stream_id;
 		execution.m_packets      = 0;
 		execution.m_packets_hash = 0;
+#if defined(KEEL_GPU)
+		if (m_front_mode == FrontMode::Direct && Keel::Cp::ShadowTap::Active()) {
+			Keel::Cp::ShadowTap::Begin(this, static_cast<uint32_t>(m_interrupt_event_id), execution.m_stream_id, *this, commands.data(), commands.size());
+		}
+#endif
 		if (m_front_mode == FrontMode::Inline && CpSeq::VerifyMode() != 0) {
 			if (m_verifier == nullptr) {
 				m_verifier.reset(new CpSeq::Verifier(m_renderer, m_interrupt_event_id));
@@ -3201,6 +3299,11 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	// Draw-prep: every draw parsed in this slice is committed before the slice ends.
 	DrainPreparedDraws();
 	const bool complete = execution.m_buffer_stack.empty();
+#if defined(KEEL_GPU)
+	if (complete && m_front_mode == FrontMode::Direct && Keel::Cp::ShadowTap::Active()) {
+		Keel::Cp::ShadowTap::End(this);
+	}
+#endif
 	if (complete && m_verifier != nullptr && m_verifier->Follows(execution.m_stream_id)) {
 		// KYTY_CP_SEQ_VERIFY: the reference front must end its stream here too.
 		m_verifier->Finish();
@@ -4852,8 +4955,13 @@ void CommandProcessor::ExecDispatchIndirect(const CpSeq::DispatchIndirectOp& op)
 		return;
 	}
 	// KYTY_INDIRECT_THREADS_GPU: thread counts converted on the GPU (no GPU drain for the read).
-	if ((op.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 &&
-	    !RenderExecutor::IndirectThreadsOnGpu()) {
+#if defined(KYTY_PSM)
+	const bool threads_on_gpu = (op.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 &&
+	                            Psm::Compute::IndirectThreadsOnGpuAt(op.args_addr, sizeof(vk::DispatchIndirectCommand));
+#else
+	const bool threads_on_gpu = RenderExecutor::IndirectThreadsOnGpu();
+#endif
+	if ((op.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && !threads_on_gpu) {
 		const auto args = ReadGuestForCp<vk::DispatchIndirectCommand>(op.args_addr);
 		FlightRec::Rec(FlightRec::EvIndirect, 1, op.args_addr,
 		               args.x | (static_cast<uint64_t>(args.y) << 32u), args.z);
@@ -5189,6 +5297,15 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
 		        timestamps != nullptr        ? timestamps->TakeDeferred(timestamp_slot, value)
 		        : completion_time != nullptr ? completion_time->DeferredValue(tick, value)
 		                                     : value;
+#if defined(KYTY_PSM)
+		    // NPS5_STALL_INJECT label (tests): this end-of-pipe label is never written and stays pending.
+		    if (Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Label)) [[unlikely]] {
+			    std::fprintf(stderr, "[psm] NPS5_STALL_INJECT label: the deferred label 0x%llx (tick %llu) is dropped (test)\n",
+			                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(tick));
+			    if (interrupt) renderer->TriggerInterrupt(event_id, interrupt_context_id);
+			    return;
+		    }
+#endif
 		    const bool sent = gpu.TrySendCommand([renderer, &gpu, address, written, size, tick,
 		                                          interrupt, event_id, interrupt_context_id,
 		                                          trace_queue, prior, reuse_trace] {
@@ -6637,7 +6754,24 @@ CpSeq::Result CommandProcessor::Submit(CpSeq::OpKind kind, const void* payload,
                                        uint32_t payload_size, const void* data,
                                        uint32_t data_size) {
 	switch (m_front_mode) {
-		case FrontMode::Direct: return ExecuteOp(kind, payload, data);
+		case FrontMode::Direct: {
+#if defined(KEEL_GPU)
+			if (Keel::Cp::ShadowTap::Active() && g_current_execution != nullptr && !CpSeq::IsTransport(kind)) {
+				// KEEL_CP=2, direct path (compute queues): Keel's front compares before Kyty executes; a retried (suspended) op is not
+				// compared twice.
+				const Keel::Regs regs {&m_ctx, &m_ucfg, &m_sh_ctx};
+				Keel::Cp::ShadowTap::Before(this, static_cast<uint32_t>(kind), g_current_execution->m_packets, 0, payload, data, data_size, &regs);
+				const auto result = ExecuteOp(kind, payload, data);
+				if (result.suspended) {
+					Keel::Cp::ShadowTap::Suspended(this);
+				} else if (CpSeq::IsLockstep(kind)) {
+					Keel::Cp::ShadowTap::After(this, static_cast<uint32_t>(kind), false, result.value);
+				}
+				return result;
+			}
+#endif
+			return ExecuteOp(kind, payload, data);
+		}
 		case FrontMode::Inline: return SubmitInline(kind, payload, payload_size, data, data_size);
 		case FrontMode::Reference: {
 			EXIT_IF(m_capture == nullptr || g_current_execution == nullptr);
@@ -7044,7 +7178,8 @@ const uint32_t* CommandProcessor::ReadRegisterPairs(uint64_t address, uint32_t n
 	// KYTY_CP_SEQ_VERIFY: the front's read is compared with the reference front's serial read.
 	const bool check =
 	    m_front_mode == FrontMode::Reference ||
-	    (m_front_mode == FrontMode::Thread && CpSeq::VerifyMode() != 0) ||
+	    (m_front_mode == FrontMode::Thread && CpSerialParse()) ||
+	    (m_front_mode == FrontMode::Direct && KeelShadowActive()) ||
 	    (m_front_mode == FrontMode::Inline && m_verifier != nullptr &&
 	     g_current_execution != nullptr && m_verifier->Follows(g_current_execution->m_stream_id));
 	if (check) {
@@ -7140,6 +7275,9 @@ void CommandProcessor::CopyFrontState(const CommandProcessor& from) {
 // draw preparations then span the packets between ordering points, and a preparation that read
 // the written bytes must fail its certificate at commit (drawPrep.h, P3-SEQUENCER.md 2.6).
 void NoteCpWrite(uint64_t address, uint64_t size) {
+#if defined(KYTY_PSM)
+	Psm::Memory::LogGuestWrite("the command stream", address, size);
+#endif
 	InplaceStats::NoteCpWriteDefault(address, size);
 	if (CpSeq::ConfiguredMode() == CpSeq::Mode::Thread && address != 0 && size != 0) {
 		Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
@@ -7285,7 +7423,7 @@ bool CommandProcessor::CpWriteRange(CpSeq::OpKind kind, const void* payload, uin
 // each wait: either answer is valid at any wait.
 static Live::Switch g_cp_wait_journal("KYTY_CP_WAIT_JOURNAL", Live::ParseDefaultOff);
 static bool WaitJournalEnabled() {
-	return g_cp_wait_journal.Get() != 0 && CpSeq::VerifyMode() == 0;
+	return g_cp_wait_journal.Get() != 0 && !CpSerialParse();
 }
 
 CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* payload,
@@ -7379,7 +7517,7 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
 		}
 		if (decide_known && kind != CpSeq::OpKind::WaitRegMem &&
 		    (decide_mode & CpDecide::ModeFront) != 0 && (decide_mode & CpDecide::ModeVerify) == 0 &&
-		    CpSeq::VerifyMode() == 0) {
+		    !CpSerialParse()) {
 			if (decide_stats) {
 				CpDecide::Add(CpDecide::g_stats.front_served[decide_site]);
 			}
@@ -7449,7 +7587,7 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
 	// bytes).
 	if (kind == CpSeq::OpKind::WaitRegMem && decide_known && decide_value != 0 &&
 	    (decide_mode & CpDecide::ModeFront) != 0 && (decide_mode & CpDecide::ModeVerify) == 0 &&
-	    CpSeq::VerifyMode() == 0) {
+	    !CpSerialParse()) {
 		if (decide_stats) {
 			CpDecide::Add(CpDecide::g_stats.front_served[CpDecide::SiteWait]);
 		}
@@ -7550,7 +7688,7 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void* 
 		have = FrontKnown(address, size, known, false, &pending);
 	}
 	if (have && (mode & CpDecide::ModeFront) != 0 && (mode & CpDecide::ModeVerify) == 0 &&
-	    CpSeq::VerifyMode() == 0) {
+	    !CpSerialParse()) {
 		std::memcpy(dst, known, size);
 		if (stats) {
 			CpDecide::Add(CpDecide::g_stats.front_served[CpDecide::SiteRegRead]);
@@ -7921,12 +8059,12 @@ bool CommandProcessor::SequenceSubmission(const CpSeq::Intake& intake) {
 	const bool handoff = intake.graphics && !intake.constant_commands.empty();
 	CpSeq::StreamBeginOp begin;
 	begin.submission = intake.sequence;
-	if (CpSeq::VerifyMode() != 0 && intake.graphics && !handoff) {
+	if (CpSerialParse() && intake.graphics && !handoff) {
 		// The reference front starts from this front state (owned by the op).
 		auto* state = new CommandProcessor(m_renderer, m_interrupt_event_id);
 		state->CopyFrontState(*this);
 		begin.state  = reinterpret_cast<uint64_t>(state);
-		begin.verify = 1;
+		begin.verify = CpSeq::VerifyMode() != 0 ? 1u : 0u;
 	}
 	(void)SubmitThread(CpSeq::OpKind::StreamBegin, &begin, sizeof(begin), nullptr, 0);
 	if (!intake.graphics) {
@@ -8488,6 +8626,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 					}
 					m_verifier->Attach(*state, submission, commands);
 				}
+#if defined(KEEL_GPU)
+				if (Keel::Cp::ShadowTap::Active()) {
+					Keel::Cp::ShadowTap::Begin(this, 0, submission, *state, commands.data(), commands.size());
+				}
+#endif
 				delete state;
 			} else if (m_verifier != nullptr) {
 				m_verifier->Detach();
@@ -8501,6 +8644,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
 				m_verifier->Finish();
 			}
+#if defined(KEEL_GPU)
+			if (Keel::Cp::ShadowTap::Active()) {
+				Keel::Cp::ShadowTap::End(this);
+			}
+#endif
 			m_ops->Pop();
 			sequencer.NoteExecuted(sequence + 1u);
 			execution.m_made_progress = true;
@@ -8562,6 +8710,17 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 			previous = GetScheduler().BindRegisters(snapshot->context, snapshot->user_config,
 			                                        snapshot->shaders);
 		}
+#if defined(KEEL_GPU)
+		if (Keel::Cp::ShadowTap::Active() && !retry && !CpSeq::IsTransport(kind)) {
+			// KEEL_CP=2: Keel's front parses to the same op and compares before Kyty executes it (its result is the one used).
+			Keel::Regs shadow_regs;
+			if (snapshot != nullptr) {
+				shadow_regs = {&snapshot->context, &snapshot->user_config, &snapshot->shaders};
+			}
+			Keel::Cp::ShadowTap::Before(this, static_cast<uint32_t>(kind), packet, header.flags, view.payload, view.data,
+			                            view.DataSize(), snapshot != nullptr ? &shadow_regs : nullptr);
+		}
+#endif
 		m_executing       = true;
 		uint64_t diagnostic_args[4] {};
 		if (HangWatchdog::Enabled()) {
@@ -8589,6 +8748,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
 		if (following && m_verifier->Follows(submission)) {
 			m_verifier->After(view, result);
 		}
+#if defined(KEEL_GPU)
+		if (Keel::Cp::ShadowTap::Active() && CpSeq::IsLockstep(kind)) {
+			Keel::Cp::ShadowTap::After(this, static_cast<uint32_t>(kind), false, result.value);
+		}
+#endif
 		if (snapshot != nullptr) {
 			sequencer.Snapshots().Release();
 		}

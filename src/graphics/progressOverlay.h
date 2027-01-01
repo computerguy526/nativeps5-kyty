@@ -81,15 +81,25 @@ inline bool InDumps() {
 inline constexpr uint64_t kDemoMs = 12000, kDemoTotal = 400;
 // Applies the demo to a snapshot; returns true while the demo overrides (then the caller treats the
 // game frame as unseen).
-inline bool ApplyDemo(uint64_t now_ms, CompileProgress::Snapshot& s) {
-	static uint64_t start = 0;
+inline bool ApplyDemo(uint64_t now_ms, CompileProgress::Snapshot& s, bool game_frame_seen = true) {
+	static uint64_t start = 0, box_start = 0;
 	if (!DemoEnabled()) return false;
 	if (start == 0) start = now_ms;
 	const uint64_t t = now_ms - start;
-	if (t >= kDemoMs) return false;
-	s.replay_total = kDemoTotal;
-	s.replay_done  = t * kDemoTotal / kDemoMs;
-	return true;
+	if (t < kDemoMs) { // the card before the first picture
+		s.replay_total = kDemoTotal;
+		s.replay_done  = t * kDemoTotal / kDemoMs;
+		return true;
+	}
+	// Then the same work behind the game, for the box: it starts when the game has a picture (a slow start must not use it up).
+	if (!game_frame_seen) return false;
+	if (box_start == 0) box_start = now_ms;
+	const uint64_t u = now_ms - box_start;
+	if (u >= kDemoMs) return false;
+	s.replay_total  = kDemoTotal;
+	s.replay_done   = u * kDemoTotal / kDemoMs;
+	s.hold_session  = false;
+	return false;
 }
 
 // Set by the presenter when a real (non blank) main-bus guest frame is presented.
@@ -110,7 +120,8 @@ inline bool LiveWork(const CompileProgress::Snapshot& s) {
 inline Mode Wanted(const CompileProgress::Snapshot& s, bool game_frame) {
 	if (!game_frame)
 		return Mode::Card; // from the first overlay paint until the first real game frame
-	return LiveWork(s) ? Mode::Badge : Mode::Hidden;
+	// In play: the small box while anything is built in the background (a replay too) or the game waits for a build.
+	return LiveWork(s) || ReplayActive(s) ? Mode::Badge : Mode::Hidden;
 }
 
 struct View {
@@ -122,6 +133,9 @@ struct View {
 	int32_t  live        = 0;
 	bool     waiting     = false;
 	double   eta_seconds = -1.0; // < 0 unknown
+	bool     left_known  = false; // the words of the time left (progressEta.h): about 2 min left
+	uint32_t left_q      = 0;
+	bool     left_estimating = false; // work has gone on for a few seconds and the rate is not known: "estimating..."
 };
 
 inline std::size_t FormatEta(char* out, std::size_t size, double seconds) {
@@ -141,6 +155,20 @@ class Machine {
 public:
 	// Advances the state to `now_ms` (monotonic ms) and returns the view to draw.
 	View Step(uint64_t now_ms, const CompileProgress::Snapshot& s, bool game_frame) {
+		// v2.0: on a first start (a launch hold ran) the card stays in the middle until the list is built, not until the game's
+		// first non-black frame (ProgressEta::CardHold: handed to the box once, and only when what is left is long); a gap of
+		// 1.5 s between two phases of the work does not close it.
+		if (s.hold_session) {
+			if (ReplayActive(s)) {
+				m_hold_card_until = now_ms + ProgressEta::Presence::kCardGraceMs;
+			}
+			const bool background = (ReplayActive(s) && !m_tail.Tick(now_ms, s.replay_done, s.replay_total)) || now_ms < m_hold_card_until;
+			const bool starting = !m_hold_seen && ReplayActive(s); // (the card is up from the first paint)
+			m_hold_seen = m_hold_seen || starting;
+			if (m_hold.Tick(now_ms, !game_frame || starting, background, s.waiting > 0, m_left_known, m_left_s) == ProgressEta::Place::Centre) {
+				game_frame = false;
+			}
+		}
 		uint64_t dt = m_have ? (now_ms >= m_last_ms ? now_ms - m_last_ms : 0) : 0;
 		dt          = std::min(dt, kMaxStepMs);
 		m_have      = true;
@@ -217,11 +245,25 @@ public:
 			v.mode  = Mode::Badge;
 			v.alpha = m_badge_alpha;
 		}
-		if (ReplayActive(s) && m_replay_started && s.replay_done != 0 &&
-		    now_ms - m_replay_start_ms >= kEtaMinMs) {
-			const double per = static_cast<double>(now_ms - m_replay_start_ms) / 1000.0 /
-			                   static_cast<double>(s.replay_done);
-			v.eta_seconds    = per * static_cast<double>(s.replay_total - s.replay_done);
+		if (ReplayActive(s)) {
+			// The time left from the rate of the last seconds, over the same unit as the bar (the one unit of every compile path
+			// when the snapshot has it: systemOverlay.cpp puts it in replay_*).
+			ProgressEta::Work w;
+			w.shaders_done  = s.replay_done;
+			w.shaders_total = s.replay_total;
+			const auto left = m_eta.Update(now_ms, ProgressEta::WeightedDone(w), ProgressEta::WeightedTotal(w));
+			m_left_known    = left.known;
+			m_left_s        = left.seconds;
+			if (left.known) {
+				v.left_known  = true;
+				v.left_q      = left.quantised;
+				v.eta_seconds = left.seconds;
+			} else if (m_replay_started && ProgressEta::ShowEstimating(false, now_ms - m_replay_start_ms)) {
+				v.left_estimating = true;
+			}
+		} else {
+			m_eta.Reset();
+			m_left_known = false;
 		}
 		return v;
 	}
@@ -255,6 +297,13 @@ private:
 	float    m_card_alpha       = 0.0f;
 	float    m_badge_alpha      = 0.0f;
 	double   m_bar              = 0.0;
+	ProgressEta::Estimator m_eta;
+	uint64_t m_hold_card_until = 0;
+	ProgressEta::CardHold m_hold;
+	ProgressEta::TailWatch m_tail;
+	bool   m_hold_seen = false;
+	bool   m_left_known = false;
+	double m_left_s     = 0;
 };
 
 } // namespace Libs::Graphics::ProgressOverlay

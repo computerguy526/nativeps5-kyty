@@ -553,4 +553,29 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	program.shader_info_complete = true;
 }
 
+uint32_t PixelInputPastCount(const Program& program, uint32_t input_num) {
+	uint32_t past = UINT32_MAX;
+	if (program.stage != ShaderType::Pixel) {
+		return past;
+	}
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			switch (inst.GetOpcode()) {
+				case ValueOpcode::GetAttribute:
+				case ValueOpcode::GetAttributeF16:
+				case ValueOpcode::GetInterpolationParameter:
+				case ValueOpcode::GetParameterField: break;
+				default: continue;
+			}
+			// (A reference that is not a constant stays CollectShaderInfo's failure.)
+			const auto index = inst.Arg(0);
+			if (!index.IsImmediate() || index.GetType() != Type::U32 || index.U32() < input_num) {
+				continue;
+			}
+			past = past == UINT32_MAX ? index.U32() : std::max(past, index.U32());
+		}
+	}
+	return past;
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

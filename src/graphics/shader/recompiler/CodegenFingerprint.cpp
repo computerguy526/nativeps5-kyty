@@ -55,6 +55,7 @@ std::string_view FingerprintSwitchValue(std::string_view name, std::string_view 
 	// Path-valued switches: the list's CONTENT is in the fingerprint (fast_math_acl); where the
 	// file lives is not codegen.
 	if (name == "KYTY_FAST_MATH_DENY" || name == "KYTY_FAST_MATH_ALLOW") return {};
+	if (name == "KYTY_CFG_ONLY" || name == "KYTY_CFG_DENY") return {}; // content: "cfg_acl1"
 	// KYTY_BDA_FENCE: verify and 1 emit the same code (the "bda_fence_log" tag below); 0 / off emit
 	// none. KYTY_BDA_FENCE_DIAG only logs.
 	if (name == "KYTY_BDA_FENCE") {
@@ -182,6 +183,15 @@ std::vector<uint8_t> CodegenFingerprint() {
 	if (options.indirect_coherent) {
 		b.Text("indirect_coherent");
 	}
+	if (options.coherent_bda_atomic) {
+		b.Text("coherent_bda_atomic");
+	}
+	if (options.global_stores) {
+		b.Text("global_stores");
+	}
+	if (options.coherent_buffer_atomic) {
+		b.Text("coherent_buffer_atomic");
+	}
 	if (options.buffer_pair_atomic) {
 		// The bound-V# pairs depend on the device (8-byte aligned bindings).
 		b.Text(Spirv::GetHostBufferPairAtomics() ? "buffer_pair_atomic" : "buffer_pair_atomic_bda");
@@ -265,8 +275,40 @@ std::vector<uint8_t> CodegenFingerprint() {
 			b.Text("huge_helper_outline1");
 		}
 	}
+	if (options.bda_read_call) {
+		b.Text("bda_read_call1"); // only when on: the default fingerprint is unchanged
+		b.U32(options.bda_read_call_words);
+	}
 	if (options.cfg_clone_regions) {
 		b.Text("cfg_clone_regions1");
+	}
+	if (options.cfg_break_merge) {
+		b.Text("cfg_break_merge1"); // only when on: the default fingerprint is unchanged
+	}
+	if (options.cfg_skip_route) {
+		b.Text("cfg_skip_route1");
+	}
+	if (options.cfg_skip_route_rt) {
+		b.Text("cfg_skip_route_rt1"); // only when on
+	}
+	// wolvperf15: KYTY_CFG_ONLY / KYTY_CFG_DENY content, only when a gated word is on and a list is
+	// set (the default fingerprint and every list-less identity are unchanged).
+	if ((options.cfg_break_merge || options.cfg_skip_route || options.cfg_clone_exits ||
+	     options.cfg_clone_regions) &&
+	    (options.cfg_only_set || !options.cfg_deny.empty())) {
+		b.Text("cfg_acl1");
+		b.U8(options.cfg_only_set ? 1u : 0u);
+		b.U32(static_cast<uint32_t>(options.cfg_only.size()));
+		for (const auto hash: options.cfg_only) {
+			b.U64(hash);
+		}
+		b.U32(static_cast<uint32_t>(options.cfg_deny.size()));
+		for (const auto hash: options.cfg_deny) {
+			b.U64(hash);
+		}
+	}
+	if (options.call_target_slots) {
+		b.Text("call_target_slots1"); // only when on
 	}
 	if (options.heap_key_mask) {
 		b.Text("heap_key_mask");
@@ -363,11 +405,17 @@ std::vector<uint8_t> CodegenFingerprint() {
 	if (options.mad_flush) {
 		b.Text("mad_flush");
 	}
+	if (options.position_nonfinite_cull) {
+		b.Text("position_nonfinite_cull");
+	}
 	if (!options.position_slice_lds) {
 		b.Text("position_slice_lds_off");
 	}
 	if (options.f16_exact_round) {
 		b.Text("f16_exact_round");
+	}
+	if (options.f64_int_compare) {
+		b.Text("f64_int_compare");
 	}
 	if (options.movrel_full_m0) {
 		b.Text("movrel_full_m0");

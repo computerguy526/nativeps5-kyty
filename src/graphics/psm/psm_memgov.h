@@ -23,6 +23,8 @@ struct Limits {
 	uint64_t spare_frames   = 0; // a spare texture of a renamed surface stays this many frames
 	uint64_t staging_keep   = 0; // idle upload staging chunks kept, bytes
 	uint64_t age_frames     = 0; // above the budget, a texture unused this many frames may go
+	uint64_t target_idle_ns = 0; // an idle target whose memory is gone/rewritten leaves after this long (0: never)
+	uint64_t target_snap_ns = 0; // ... its page counters are first taken after this long
 };
 
 // A value times permille/1000, not below `floor` (or the value itself when that is smaller), never above it.
@@ -50,6 +52,8 @@ struct Limits {
 	l.spare_frames         = Scale(base.spare_frames, permille, 8);
 	l.staging_keep         = Scale(base.staging_keep, permille, 4 * MiB);
 	l.age_frames           = Scale(base.age_frames, permille, 30);
+	l.target_idle_ns       = Scale(base.target_idle_ns, permille, 3'000'000'000u);
+	l.target_snap_ns       = Scale(base.target_snap_ns, permille, 1'000'000'000u);
 	return l;
 }
 
@@ -65,6 +69,35 @@ struct Limits {
 		}
 	}
 	return covered;
+}
+
+// True when every page's counter is higher than in the snapshot taken before (same pages, same order): each page of the
+// memory was stored to since. An empty or different-sized pair is never "all changed".
+[[nodiscard]] inline bool AllPagesChanged(const std::vector<uint64_t>& before, const std::vector<uint64_t>& now) {
+	if (before.empty() || before.size() != now.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < before.size(); i++) {
+		if (now[i] <= before[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// NPS5_PSM_TARGET_REACHED: does the image [other, +other_size), drawn later, take a part of [base, +size) away from the image
+// there? Yes when the two share more than a slack (64 KiB, and a sixteenth of the smaller one: sizes are computed with padding,
+// neighbours in a heap may seem to touch) and the later one also has that much outside: it is another image placed across
+// this one, not one of its levels, slices or a smaller extent at its address (those lie inside it).
+[[nodiscard]] constexpr bool ReachedFromOutside(uint64_t base, uint64_t size, uint64_t other, uint64_t other_size) noexcept {
+	if (size == 0 || other_size == 0 || other >= base + size || base >= other + other_size) {
+		return false;
+	}
+	const uint64_t lo = std::max(base, other), hi = std::min(base + size, other + other_size);
+	const uint64_t slack   = std::max<uint64_t>(65536, std::min(size, other_size) / 16);
+	const uint64_t shared  = hi - lo;
+	const uint64_t outside = other_size - shared;
+	return shared > slack && outside > slack;
 }
 
 // A one-shot flush (the governor just activated): everything idle for this long goes now.

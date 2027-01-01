@@ -11,6 +11,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -152,8 +154,17 @@ inline void ExpandFans(std::vector<uint32_t>& out, uint32_t count, uint32_t per_
 	}
 }
 
+// Whether a draw is an object with a depth of its own (DB_DEPTH_CONTROL: its test, its write, the compare function):
+// left out of a frame, it is not there, and what is behind it shows. Any other draw leaves a hole in the picture: what a
+// depth pre-pass has drawn already (an equal test, or no depth of its own: nothing behind it is drawn), a pass over the
+// whole picture, a light that is added to it. A quad may be as large as the picture.
+[[nodiscard]] constexpr bool StandsAlone(bool depth_test, bool depth_write, uint32_t compare, uint32_t vertices) {
+	constexpr uint32_t Never = 0, Equal = 2, Always = 7;
+	return depth_test && depth_write && compare != Never && compare != Equal && compare != Always && vertices > 6;
+}
+
 // How long draws wait for shaders and pipelines that are not built yet. A draw into a target the
-// game renders every frame waits only while the frame's budget lasts and is then skipped: the next
+// game renders every frame (that StandsAlone) waits only while the frame's budget lasts and is then skipped: the next
 // frame draws it again. Anything else (a target younger than RecurrentFrames frames or drawn now and
 // then, a small or depth-only target: a cached shadow map, a probe, a lookup table) waits until the
 // pipeline is there: skipped, its contents would be missing for good.
@@ -161,6 +172,7 @@ class PipelineBudget {
 public:
 	static constexpr uint32_t RecurrentFrames = 4;
 	static constexpr uint32_t SmallPixels     = 1280u * 720u;
+	static constexpr uint32_t MostLeftOut     = 16; // draws of a frame; more are not an object but the scene
 
 	explicit PipelineBudget(uint64_t budget_ns): m_budget_ns(budget_ns) {}
 
@@ -172,6 +184,7 @@ public:
 		if (frame != m_frame) {
 			m_frame    = frame;
 			m_spent_ns = 0;
+			m_left_out = 0;
 		}
 		m_target = target;
 		auto& t  = m_targets[target];
@@ -192,6 +205,9 @@ public:
 		return m_spent_ns >= m_budget_ns ? 0 : m_budget_ns - m_spent_ns;
 	}
 	void Spend(uint64_t ns) { m_spent_ns += ns; }
+	// A draw of this frame was left out; and whether no other one may be.
+	void               NoteLeftOut() { m_left_out++; }
+	[[nodiscard]] bool LeftOutEnough() const { return m_left_out >= MostLeftOut; }
 
 private:
 	struct Target {
@@ -201,6 +217,7 @@ private:
 	std::unordered_map<uint64_t, Target> m_targets;
 	uint64_t m_budget_ns = 0, m_spent_ns = 0;
 	uint64_t m_target = 0, m_frame = UINT64_MAX;
+	uint32_t m_left_out  = 0; // of the frame's draws
 	bool     m_recurrent = false;
 };
 
@@ -316,6 +333,20 @@ public:
 		}
 		return best;
 	}
+	// The copy written just before `newest` (the frame before its frame), when the GPU is done with it; -1: none.
+	template <class Done>
+	[[nodiscard]] int Before(int newest, Done done) const {
+		if (newest < 0 || m_slots[newest].serial < 2) {
+			return -1;
+		}
+		for (uint32_t i = 0; i < Size; i++) {
+			const auto& slot = m_slots[i];
+			if (slot.serial == m_slots[newest].serial - 1 && done(slot.tick)) {
+				return static_cast<int>(i);
+			}
+		}
+		return -1;
+	}
 	void Written(int slot, uint64_t tick, uint64_t frame) { m_slots[slot] = {tick, frame, ++m_serial}; }
 
 private:
@@ -377,6 +408,25 @@ private:
 	uint32_t                            m_once = 0;
 };
 
+// NPS5_PSM_MESH_STEADY (on with NPS5_PSM_NATIVE_MESH_INDIRECT=3; =0 the old way): what a draw does with the newest converted
+// record (one or two frames old) and the one converted the frame before it (null: none). The old result is drawn only while the
+// record holds still: a record that changed between two frames (particles that are born, die or move in the game's ring) is read on
+// the CPU for this frame, as mode 0 does, because a stale count, first index or index address with this frame's buffers draws
+// particles whose data is not there (the black liquid of a broken goo blob, USER playtest 12-13). Two empty results: nothing.
+enum class StaleRecord : uint8_t { Nothing, Draw, Cpu };
+[[nodiscard]] inline StaleRecord SteadyRecord(const uint32_t newest[10], const uint32_t* before) {
+	const bool empty = newest[0] == 0 || newest[1] == 0 || newest[4] == 0;
+	if (before == nullptr) {
+		return empty ? StaleRecord::Nothing : StaleRecord::Cpu;
+	}
+	for (uint32_t i = 0; i < 10; i++) {
+		if (newest[i] != before[i]) {
+			return StaleRecord::Cpu;
+		}
+	}
+	return empty ? StaleRecord::Nothing : StaleRecord::Draw;
+}
+
 // The direct draw of a converted record (psm_ngg.h ConvertMeshRecord); false: it draws nothing.
 inline bool DirectMeshDraw(const uint32_t out[10], const DrawArgs& indirect, DrawArgs& direct) {
 	if (out[0] == 0 || out[1] == 0 || out[4] == 0) {
@@ -398,6 +448,192 @@ inline bool DirectMeshDraw(const uint32_t out[10], const DrawArgs& indirect, Dra
 	direct.offsets_from_args          = true;
 	direct.render_target_slice_offset = indirect.render_target_slice_offset;
 	return true;
+}
+
+// NPS5_PSM_NATIVE_MESH_INDIRECT=4 (meshdesign 12-13): the record of an indirect mesh draw is converted on the GPU in the
+// same frame and drawn from that, no CPU read, once its site has proved itself. A site: one record address (and the
+// inputs its conversion was made with). New: first seen, its inputs or writers changed, or no draw of it for idle_ns.
+// Then for `prove` draws (NPS5_PSM_MESH_PROVE, 3) the draw reads the record on the CPU, as mode 0, and the GPU's conversion
+// of the same record is compared with the CPU twin's of the words the CPU read: all equal -> Trusted (GPU from then on);
+// one difference -> Refused (CPU, as mode 0) until the idle restart (a level's end). prove = MeshProveAll: every draw is
+// compared and drawn from the CPU (watch). NPS5_PSM_MESH_PROVE_NONZERO=1 (default off): also require at least one
+// non-empty equal compare before Trusted. Pure: psm_draw_util_test / psm_mesh4_v2_test.
+enum class MeshPath : uint8_t { Gpu, Prove, Cpu };
+inline constexpr uint32_t MeshProveAll = UINT32_MAX;
+// Whether a converted indirect mesh record (psm_ngg.h ConvertMeshRecord) draws non-empty work.
+[[nodiscard]] constexpr bool MeshRecordNonZero(const uint32_t out[10]) {
+	return out[0] != 0 && out[1] != 0 && out[4] != 0;
+}
+struct MeshSite {
+	enum class State : uint8_t { New, Proving, Trusted, Refused };
+	State    state          = State::New;
+	uint64_t inputs         = 0, writers = 0; // what it was proved with
+	uint32_t proved         = 0;              // equal compares
+	uint32_t gen            = 0;              // a compare of an older generation is not counted
+	uint64_t last_ns        = 0;              // its last draw
+	bool     nonzero_proved = false;          // at least one non-empty equal compare in this generation
+	// A draw of the site at `now`: which path. *gen_out: the generation a Prove compare belongs to.
+	MeshPath Draw(uint64_t in, uint64_t wr, uint64_t now, uint64_t idle_ns, uint32_t prove, uint32_t* gen_out = nullptr) {
+		const bool idle = last_ns != 0 && now >= last_ns + idle_ns;
+		last_ns         = now;
+		if (state == State::New || idle || (state != State::Refused && (in != inputs || wr != writers))) {
+			state          = prove == 0 ? State::Trusted : State::Proving;
+			inputs         = in;
+			writers        = wr;
+			proved         = 0;
+			nonzero_proved = false;
+			gen++;
+		}
+		if (gen_out != nullptr) {
+			*gen_out = gen;
+		}
+		switch (state) {
+			case State::Trusted: return MeshPath::Gpu;
+			case State::Proving: return MeshPath::Prove;
+			default: return MeshPath::Cpu;
+		}
+	}
+	// What a Prove draw's compare found. Returns true when the site went Refused by it.
+	// nonzero: the compared record drew non-empty work; require_nonzero: NPS5_PSM_MESH_PROVE_NONZERO=1 (default off).
+	bool Result(uint32_t of_gen, bool equal, uint32_t prove, bool nonzero = false, bool require_nonzero = false) {
+		if (of_gen != gen || state != State::Proving) {
+			return false;
+		}
+		if (!equal) {
+			state = State::Refused;
+			return true;
+		}
+		if (nonzero) {
+			nonzero_proved = true;
+		}
+		if (proved < UINT32_MAX) {
+			++proved;
+		}
+		if (prove != MeshProveAll && proved >= prove && (!require_nonzero || nonzero_proved)) {
+			state = State::Trusted;
+		}
+		return false;
+	}
+};
+// NPS5_PSM_MESH_PROVE: 0..60 draws, "all" (watch), unset or junk: 3.
+[[nodiscard]] inline uint32_t MeshProveDraws(const char* word) {
+	if (word == nullptr || *word == '\0') {
+		return 3;
+	}
+	if (std::strcmp(word, "all") == 0) {
+		return MeshProveAll;
+	}
+	char*      end   = nullptr;
+	const auto value = std::strtoll(word, &end, 10);
+	return end != word && *end == '\0' && value >= 0 && value <= 60 ? static_cast<uint32_t>(value) : 3u;
+}
+// NPS5_PSM_MESH_PROVE_NONZERO: "1" requires at least one non-empty equal compare before Trusted; default off.
+[[nodiscard]] inline bool MeshProveNonZero(const char* word) {
+	return word != nullptr && std::strcmp(word, "1") == 0;
+}
+// Which mode-4 draws may take the GPU path at all (the rest read on the CPU, as mode 0). One reason per draw, the first.
+enum class MeshRefusal : uint8_t { None, Count, Split, Restart, NoSize, NoRoom, NoKernel, Total };
+[[nodiscard]] inline MeshRefusal MeshEligible(uint32_t max_count, uint64_t count_addr, uint32_t split_groups, bool restart,
+                                              bool indexed, uint32_t index_buffer_size) {
+	if (max_count != 1 || count_addr != 0) return MeshRefusal::Count;
+	if (split_groups != 0) return MeshRefusal::Split;
+	if (restart) return MeshRefusal::Restart;
+	if (indexed && index_buffer_size == 0) return MeshRefusal::NoSize;
+	return MeshRefusal::None;
+}
+
+// NPS5_PSM_RECT_INDIRECT (psm_draw.mm): what psm_rect_indirect makes of one non-indexed indirect record of a rectangle list
+// {vertex count, instances, first vertex, first instance}: six vertices for every three of the guest, the first vertex doubled
+// (the rect-list vertex variant divides vertex_id again), nothing for an absurd record. The kernel text is the same arithmetic.
+struct RectRecord {
+	uint32_t vertices = 0, instances = 0, first = 0, first_instance = 0;
+};
+[[nodiscard]] constexpr RectRecord RectIndirectRecord(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                                                      uint32_t first_instance) {
+	const uint32_t rects = vertex_count / 3u;
+	const bool     ok    = rects <= 4194304u && instance_count <= 65536u;
+	return {ok ? rects * 6u : 0u, ok ? instance_count : 0u, first_vertex * 2u, first_instance};
+}
+
+// NPS5_PSM_RECT_INDIRECT: whether an indirect rectangle-list draw is drawn natively (the rect vertex variant, records converted
+// on the GPU). Only a non-indexed draw without vertex buffers that is not a mesh draw takes that variant, and the converter needs
+// 4-byte aligned records (a single record's stride is not used). Every other indirect rectangle list is refused up front, so the
+// caller's CPU read of the record draws it, as before the word (rcreview 12-15: with vertex buffers it was drawn as plain
+// triangles; an odd stride dropped it).
+[[nodiscard]] constexpr bool RectIndirectNative(bool on, bool indexed, bool mesh, uint32_t vertex_buffers, uint32_t max_count,
+                                                uint64_t stride) {
+	return on && !indexed && !mesh && vertex_buffers == 0 && (max_count <= 1u || stride % 4u == 0u);
+}
+
+// NPS5_PSM_REFUSE_LOG=1 (off, diagnostic): an indirect draw that goes back to its caller (whose CPU read of the record waits
+// for the GPU work that wrote it) names why: the first `per_kind` of each (reason, primitive type), `total` lines in all.
+// Not thread-safe: the caller holds a lock. `why` is a string literal (compared by pointer).
+class RefusalLog {
+public:
+	explicit RefusalLog(uint32_t per_kind = 3, uint32_t kinds = 24, uint32_t total = 48)
+	    : m_per_kind(per_kind), m_kinds(kinds), m_total(total) {}
+	[[nodiscard]] bool Take(const char* why, uint32_t primitive) {
+		if (m_logged >= m_total) return false;
+		for (auto& k: m_seen) {
+			if (k.why == why && k.primitive == primitive) {
+				if (k.n >= m_per_kind) return false;
+				k.n++;
+				m_logged++;
+				return true;
+			}
+		}
+		if (m_seen.size() >= m_kinds) return false;
+		m_seen.push_back({why, primitive, 1u});
+		m_logged++;
+		return true;
+	}
+
+private:
+	struct Kind {
+		const char* why;
+		uint32_t    primitive, n;
+	};
+	uint32_t          m_per_kind, m_kinds, m_total, m_logged = 0;
+	std::vector<Kind> m_seen;
+};
+
+// --- target-less pixel shaders without the DB flags that keep them running ------------------------
+
+// NPS5_PSM_NOOP_PS_STORES=1 (default off, diagnostic/title word): a draw with no colour target and no
+// depth/stencil whose DB_SHADER_CONTROL keeps none of the flags PixelShaderActive asks for (CB mode 0,
+// target mask 0, EXEC_ON_NOOP clear) still gets its pixel program looked up. Only a program that writes
+// buffers or images then draws, without attachments (the WritesMemory check further on); one that does
+// not is left out as before. Anything other than exactly "1" is off.
+inline bool NoopPsStoresOn(const char* v) {
+	return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Whether the draw's pixel shader is prepared: the DB flags say so (active), or the word is on and the
+// draw has a pixel shader and only lacks targets (not a target the renderer cannot take).
+inline bool PixelProgramTried(bool active, bool word, bool pass_empty, bool target_unsupported, uint64_t ps_addr) {
+	return active || (word && pass_empty && !target_unsupported && ps_addr != 0);
+}
+
+// --- vertex/pixel parameter linking -------------------------------------------------------------
+
+// Whether the draw's vertex stage is linked to its pixel shader (ShaderLinkVertexPixelParameters: the
+// relocated parameters and, with KYTY_PS_PER_VERTEX=unpack, the unpacked fields of custom-interpolation
+// parameters it exports for the pixel shader). Rectangle lists never are (their vertex stage is not
+// linked). Mesh programs were not linked either, so after one the pixel shader read undefined field
+// inputs. NPS5_PSM_MESH_FIELDS=1 (default off; Wolverine profile) links them as vertex shaders are.
+// Wolverine: the dithered skin prepass read its instance id and LOD fade from those fields and dropped
+// most skin pixels.
+[[nodiscard]] constexpr bool LinksPixelParameters(bool ps_active, bool mesh, bool rects, bool mesh_fields) {
+	return ps_active && !rects && (!mesh || mesh_fields);
+}
+
+// --- start-up order -----------------------------------------------------------------------------
+
+// True for the first caller only (thread-safe). psm's SetupCodegen (the recompiler's host state:
+// bindless images, subgroups, per-vertex inputs, 64-bit atomics) runs from InitDevice before the
+// prepare threads start, and again from the window set-up, where it is then a no-op.
+inline bool FirstCall(std::atomic<bool>& done) {
+	return !done.exchange(true, std::memory_order_acq_rel);
 }
 
 } // namespace Libs::Graphics::Psm

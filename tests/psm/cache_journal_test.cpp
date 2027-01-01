@@ -477,6 +477,86 @@ PSM_TEST(the_counters_line_round_trips) {
 	PSM_CHECK(!ParseCounters("cache: shaders store=1 live=", back));
 }
 
+// What the gate reads: 0 in each line, however much was built before.
+PSM_TEST(live_builds_are_counted_between_two_lines) {
+	Counters before, now;
+	before.shaders   = {.store = 5, .live = 2, .failed = 1};
+	before.pipelines = {.store = 9, .live = 20, .failed = 0};
+	now              = before;
+	uint64_t built   = 9;
+	PSM_CHECK(ParseLive("[psm] " + FormatLive(before, now), built));
+	PSM_EQ(built, uint64_t {0});
+	now.pipelines.live += 3;
+	now.kernels.live += 1;
+	now.shaders.store += 4; // (were there already)
+	now.preparing   = true;
+	const auto text = FormatLive(before, now);
+	PSM_CHECK(ParseLive(text, built));
+	PSM_EQ(built, uint64_t {4});
+	PSM_CHECK(text.find("26 since the start") != std::string::npos && text.find("still being built") != std::string::npos);
+	PSM_CHECK(!ParseLive("[psm] perf: fps=60", built));
+}
+
+// ps5audit 2026-12-20: the recompiler's translations for draws and dispatches are in the line too, apart from the builds (a gate
+// that reads only the builds judges as before), the window's in the brackets and the session's after "since the start".
+PSM_TEST(live_translations_are_in_the_line_apart_from_the_builds) {
+	Counters before, now;
+	before.translations = 7;
+	now                 = before;
+	now.translations += 3;
+	now.kernels.live += 1;
+	const auto text = FormatLive(before, now);
+	uint64_t   built = 0, window = 0, session = 0;
+	PSM_CHECK(ParseLive("[psm] " + text, built));
+	PSM_EQ(built, uint64_t {1}); // the translations are no builds
+	PSM_CHECK(ParseLiveTranslations("[psm] " + text, window, session));
+	PSM_EQ(window, uint64_t {3});
+	PSM_EQ(session, uint64_t {10});
+	PSM_CHECK(text.find("kernels 1 translations 3), 1 since the start (translations 10)") != std::string::npos);
+	// the gate's pattern of the builds still matches: "<n> since the start" right after the brackets
+	PSM_CHECK(text.find("), 1 since the start") != std::string::npos);
+	// a line of an older library has none
+	PSM_CHECK(!ParseLiveTranslations("[psm] live builds 10s: 0 (shaders 0 pipelines 0 kernels 0), 0 since the start", window, session));
+	PSM_CHECK(!ParseLiveTranslations("[psm] perf: fps=60", window, session));
+	now.preparing = true;
+	PSM_CHECK(ParseLiveTranslations(FormatLive(before, now), window, session));
+	PSM_CHECK(FormatLive(before, now).find("(translations 10), the list is still being built") != std::string::npos);
+}
+
+// What a built list was built into: a store with fewer files than then was pruned or deleted (the list is built again).
+PSM_TEST(a_store_that_lost_files_since_the_list_was_built_is_noticed) {
+	const StoreCounts then {.texts = 120, .shaders = 130};
+	const auto        line = FormatStoreCounts(then);
+	PSM_CHECK(line == "store texts=120 shaders=130");
+	StoreCounts back;
+	PSM_CHECK(ParseStoreCounts(line, back));
+	PSM_CHECK(back == then);
+	PSM_CHECK(!ParseStoreCounts("list 0123 os 26 device M4", back));
+	PSM_CHECK(!ParseStoreCounts("store texts=1 shaders=2 more", back));
+	std::string why;
+	PSM_CHECK(!StoreShrank(line, then, &why));                          // the same
+	PSM_CHECK(!StoreShrank(line, {.texts = 200, .shaders = 300}, &why)); // grown (other versions' entries stay)
+	PSM_CHECK(StoreShrank(line, {.texts = 0, .shaders = 0}, &why));      // deleted
+	PSM_CHECK(why.find("0 texts and 0 shader entries, 120 and 130") != std::string::npos);
+	PSM_CHECK(StoreShrank(line, {.texts = 119, .shaders = 130}, nullptr)); // one text pruned
+	PSM_CHECK(StoreShrank(line, {.texts = 120, .shaders = 1}, nullptr));
+	PSM_CHECK(!StoreShrank("", {}, nullptr)); // a marker of an older library: nothing to compare
+	// The store's own count: its files, not temporaries or other folders.
+	const auto dir = Dir("count");
+	Store      store;
+	PSM_CHECK(store.Open(dir / "store"));
+	PSM_CHECK(store.Count() == StoreCounts {});
+	PSM_CHECK(store.PutText(HashText("kernel void a() {}"), "kernel void a() {}"));
+	PSM_CHECK(store.PutText(HashText("kernel void b() {}"), "kernel void b() {}"));
+	PSM_CHECK(store.Put(5, 6, StoredShader {1, HashText("kernel void a() {}"), {}}));
+	Write(dir / "store" / "text" / "x.msl.tmp1.2", {1, 2});
+	Write(dir / "store" / "metallib" / "y.metallib", {1});
+	PSM_CHECK((store.Count() == StoreCounts {.texts = 2, .shaders = 1}));
+	fs::remove_all(dir / "store" / "text");
+	PSM_CHECK((store.Count() == StoreCounts {.texts = 0, .shaders = 1}));
+	PSM_CHECK(StoreShrank(FormatStoreCounts({2, 1}), store.Count(), nullptr));
+}
+
 // --- the store ---
 
 PSM_TEST(store_keeps_texts_by_content) {
@@ -513,6 +593,67 @@ PSM_TEST(store_entries_are_per_converter_version) {
 	size_t files = 0;
 	for (const auto& f: fs::directory_iterator(Dir("store2") / "text")) files += f.is_regular_file() ? 1 : 0;
 	PSM_EQ(files, size_t {1});
+}
+
+// wolvperf12: other recompiler words (KYTY_CFG_*) make other SPIR-V for the same record. Their entries are their own, the
+// prepare (any SPIR-V) never takes the other words' text, and an entry from before the identity was keyed is taken only for
+// the very SPIR-V it was made from.
+PSM_TEST(store_entries_are_per_recompiler_identity) {
+	Store s;
+	PSM_CHECK(s.Open(Dir("store_codegen")));
+	const uint64_t     key = 7, abi = 3, plain = 0x1111, cfg = 0x2222;
+	const StoredShader old_text {100, HashText("dispatcher"), {1}}, cfg_text {200, HashText("structured"), {2}};
+	PSM_CHECK(CodegenAbi(abi, 0) == abi);
+	PSM_CHECK(CodegenAbi(abi, plain) != abi);
+	PSM_CHECK(CodegenAbi(abi, plain) != CodegenAbi(abi, cfg));
+	PSM_CHECK(s.Put(key, abi, old_text)); // made before the identity was in the key
+	// Off (codegen 0): as before.
+	PSM_CHECK(FindForCodegen(s, key, abi, 0, 0).has_value());
+	PSM_CHECK(!FindForCodegen(s, key, abi, 0, 200).has_value());
+	// The prepare of a run with other words asks for any SPIR-V: the old entry is not its text.
+	PSM_CHECK(!FindForCodegen(s, key, abi, cfg, 0).has_value());
+	// The game's own translation names its SPIR-V: the old entry only when it is that SPIR-V.
+	PSM_CHECK(!FindForCodegen(s, key, abi, cfg, 200).has_value());
+	const auto same = FindForCodegen(s, key, abi, plain, 100);
+	PSM_CHECK(same.has_value() && same->legacy && same->shader.text == old_text.text);
+	// Written under the identity: the next prepare finds it, and the other words' entry stays apart.
+	PSM_CHECK(s.Put(key, CodegenAbi(abi, plain), same->shader));
+	PSM_CHECK(s.Put(key, CodegenAbi(abi, cfg), cfg_text));
+	const auto a = FindForCodegen(s, key, abi, plain, 0), b = FindForCodegen(s, key, abi, cfg, 0);
+	PSM_CHECK(a.has_value() && !a->legacy && a->shader.spirv == 100);
+	PSM_CHECK(b.has_value() && !b->legacy && b->shader.spirv == 200 && b->shader.text == cfg_text.text);
+	// A tagged entry of other SPIR-V (a recompiler build that changed without a version bump) is no match either.
+	PSM_CHECK(!FindForCodegen(s, key, abi, cfg, 300).has_value());
+	PSM_CHECK(!FindForCodegen(s, 8, abi, cfg, 0).has_value());
+}
+
+// The store's base identity: the program cache file's beside it (the runs that filled the store), kept once written; that
+// identity keeps the old key, every other one gets its own (wolvperf12).
+PSM_TEST(the_store_base_identity_comes_from_the_program_cache_file) {
+	const auto dir = Dir("store_base");
+	// A program cache header as programDiskCache.cpp writes it.
+	const std::string identity = "KytyCodegenFingerprint/1 control words";
+	std::vector<uint8_t> file = {'K', 'Y', 'P', 'R', 'O', 'G', 'C', '1', 1, 0, 0, 0, 0, 0, 0, 0};
+	const uint64_t       size = identity.size();
+	file.insert(file.end(), reinterpret_cast<const uint8_t*>(&size), reinterpret_cast<const uint8_t*>(&size) + 8);
+	file.insert(file.end(), identity.begin(), identity.end());
+	file.insert(file.end(), 8, 0); // (checksum: not read here)
+	Write(dir / "psm.programs.bin", file);
+	const auto control = ProgramsFileIdentity(dir / "psm.programs.bin");
+	PSM_CHECK(control.has_value() && *control != 0);
+	PSM_CHECK(!ProgramsFileIdentity(dir / "none.bin").has_value());
+	Write(dir / "bad.bin", {'X', 'Y'});
+	PSM_CHECK(!ProgramsFileIdentity(dir / "bad.bin").has_value());
+	// A CFG arm opens a clone of the control's store first: the base is the control's, so the arm's entries are its own.
+	const uint64_t cfg = *control ^ 0x55;
+	const auto     base = StoreBaseCodegen(dir / "store", cfg, control);
+	PSM_CHECK(base == *control);
+	PSM_CHECK(KeyCodegen(base, cfg) == cfg);
+	PSM_CHECK(KeyCodegen(base, *control) == 0); // the control keeps the old key: nothing to redo
+	// Written once: later runs (whatever the program cache file says then) keep it.
+	PSM_CHECK(StoreBaseCodegen(dir / "store", *control, cfg) == *control);
+	// No program cache file: this run's identity.
+	PSM_CHECK(StoreBaseCodegen(dir / "store2", 77, std::nullopt) == 77);
 }
 
 PSM_TEST(damaged_store_entries_read_as_absent) {
@@ -589,3 +730,43 @@ PSM_TEST(a_prebuilt_library_is_found_for_its_compiler_only) {
 }
 
 PSM_TEST_MAIN()
+
+// --- how much of a list the first draw waits for (HoldsList) ---
+
+PSM_TEST(a_list_this_mac_has_not_built_holds_the_first_draw) {
+	const Records none;
+	PSM_CHECK(HoldsList(false, false, false, none));
+	PSM_CHECK(HoldsList(false, false, true, none));
+}
+
+PSM_TEST(a_prepare_run_always_holds) {
+	Records named;
+	named.Add(Sh(1));
+	named.usage[Sh(1).Key()].levels = {"title"};
+	PSM_CHECK(HoldsList(true, true, false, named));
+	PSM_CHECK(HoldsList(true, true, true, named));
+}
+
+PSM_TEST(a_built_list_does_not_hold_without_the_warm_word) {
+	Records young; // what a prepare run leaves: a few records, no scene
+	for (const uint64_t n: {1, 2, 3}) young.Add(Sh(n));
+	young.Add(Pi(1, 2, 7));
+	PSM_CHECK(!HoldsList(true, false, false, young)); // negative control: the old rule
+}
+
+PSM_TEST(the_first_session_after_a_prepare_holds_with_the_warm_word) {
+	Records young;
+	for (const uint64_t n: {1, 2, 3}) young.Add(Sh(n));
+	young.Add(Pi(1, 2, 7));
+	PSM_CHECK(HoldsList(true, false, true, young));
+	PSM_CHECK(HoldsList(true, false, true, Records {})); // an empty journal too
+}
+
+PSM_TEST(a_journal_that_names_a_scene_does_not_hold_a_built_list) {
+	Records played;
+	for (const uint64_t n: {1, 2, 3}) played.Add(Sh(n));
+	played.Add(Pi(1, 2, 7));
+	played.usage[Pi(1, 2, 7).Key()].levels = {"ps_logo"};
+	PSM_CHECK(!HoldsList(true, false, true, played)); // its own records hold the start (WaitPrepared)
+	PSM_CHECK(HoldsList(false, false, true, played)); // but not a list this Mac has not built
+}

@@ -1962,7 +1962,7 @@ struct SystemOverlay::Impl {
 			lib_total             = snapshot.lib_total;
 		}
 		bool game_frame = GameFrameSeen().load(std::memory_order_relaxed);
-		if (ApplyDemo(now_ms, snapshot)) {
+		if (ApplyDemo(now_ms, snapshot, game_frame)) {
 			game_frame = false;
 		}
 		// load card: the presenter's watchdog asks for the load card (game flips stopped while
@@ -2085,6 +2085,17 @@ struct SystemOverlay::Impl {
 				              col(255, 255, 255), text);
 				// card3: count-based only (X / T and the bar); no time-based ETA.
 				float line_y = y + small_size + gap * 0.5f;
+				if (view.left_known || view.left_estimating) { // v2.0: the time left (progressEta.h), the same words as the Metal renderer's card
+					if (view.left_known) {
+						ProgressEta::FormatLeft(text, sizeof(text), view.left_q);
+					} else {
+						std::snprintf(text, sizeof(text), "%s", ProgressEta::kEstimatingText);
+					}
+					draw->AddText(font, small_size,
+					              {(screen.x - text_width(small_size, text)) * 0.5f, line_y},
+					              col(255, 255, 255), text);
+					line_y += small_size + gap * 0.5f;
+				}
 				if (view.live > 0) {
 					std::snprintf(text, sizeof(text), "+%d new", view.live);
 					draw->AddText(font, small_size,
@@ -2106,17 +2117,34 @@ struct SystemOverlay::Impl {
 
 		// Badge: bottom-left pill (the performance overlay and trophies use the top-right).
 		const float size = 14.0f * f, pad = 10.0f * f, r = 8.0f * f, margin = 16.0f * f;
-		if (view.live > 1) {
+		if (view.live == 0 && view.total != 0) { // built behind the game (a replay in play)
+			std::snprintf(text, sizeof(text), "COMPILING %llu",
+			              static_cast<unsigned long long>(view.total - view.done));
+		} else if (view.live > 1) {
 			std::snprintf(text, sizeof(text), "COMPILING %d", view.live);
 		} else {
 			std::snprintf(text, sizeof(text), "COMPILING 1");
 		}
-		const char*  extra = view.waiting ? "DRAW WAITING" : nullptr;
+		// The second line: a draw that waits, else the time left when it is known and more than a few seconds.
+		char left_text[48] {};
+		if (view.left_known && view.left_q >= ProgressEta::kBoxMinLeftS) {
+			ProgressEta::FormatLeft(left_text, sizeof(left_text), view.left_q);
+		}
+		const char*  lines[2] {};
+		int          extras = 0;
+		if (view.waiting) {
+			lines[extras++] = "DRAW WAITING";
+		}
+		if (left_text[0] != '\0') {
+			lines[extras++] = left_text;
+		}
+		const char*  extra = extras > 0 ? lines[0] : nullptr;
 		const float  w1    = text_width(size, text),
-		             w2    = extra != nullptr ? text_width(size * 0.85f, extra) : 0.0f;
+		             w2    = std::max(extras > 0 ? text_width(size * 0.85f, lines[0]) : 0.0f,
+		                              extras > 1 ? text_width(size * 0.85f, lines[1]) : 0.0f);
 		const float  tw    = std::max(w1, w2);
-		const float  h     = pad * 2.0f + (extra != nullptr ? size * 1.0f + size * 0.85f + 2.0f * f
-		                                                    : std::max(size, r * 2.0f));
+		const float  h     = pad * 2.0f + (extras > 0 ? size * 1.0f + (size * 0.85f + 2.0f * f) * static_cast<float>(extras)
+		                                             : std::max(size, r * 2.0f));
 		const float  w     = pad * 3.0f + r * 2.0f + tw;
 		const ImVec2 tl {margin, screen.y - margin - h}, br {margin + w, screen.y - margin};
 		draw->AddRectFilled(tl, br, col(15, 18, 23, 235),
@@ -2127,8 +2155,11 @@ struct SystemOverlay::Impl {
 		const float tx = tl.x + pad * 2.0f + r * 2.0f;
 		if (extra != nullptr) {
 			draw->AddText(font, size, {tx, tl.y + pad}, col(255, 255, 255), text);
-			draw->AddText(font, size * 0.85f, {tx, tl.y + pad + size + 2.0f * f},
-			              col(176, 180, 192), extra);
+			for (int i = 0; i < extras; i++) {
+				draw->AddText(font, size * 0.85f,
+				              {tx, tl.y + pad + size + 2.0f * f + (size * 0.85f + 2.0f * f) * static_cast<float>(i)},
+				              col(176, 180, 192), lines[i]);
+			}
 		} else {
 			draw->AddText(font, size, {tx, tl.y + (h - size) * 0.5f}, col(255, 255, 255), text);
 		}

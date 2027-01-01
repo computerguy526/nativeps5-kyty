@@ -6,6 +6,8 @@
 //
 //   NPS5_PSM_JOB_THREADS=<n>   threads (default: the Mac's fast cores - 2, 2 to 12)
 
+#include "graphics/psm/psm_memcap.h"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -26,11 +28,22 @@
 
 namespace Libs::Graphics::Psm::Jobs {
 
+namespace BuildQos {
+[[nodiscard]] inline bool Parse(const char* text) { return text != nullptr && std::strtol(text, nullptr, 10) == 1; }
+[[nodiscard]] inline bool On() {
+	static const bool on = Parse(std::getenv("NPS5_PSM_BUILD_QOS"));
+	return on;
+}
+// Whether a build runs at USER_INITIATED (else UTILITY): what the game asked for soon, during a boost, or all with the word.
+[[nodiscard]] inline bool Want(bool background, bool boost, bool word) { return !background || boost || word; }
+} // namespace BuildQos
+
 // Why something is built, the most urgent first.
 enum class Need : uint8_t {
 	Now,   // the game waits for it
 	Soon,  // the game asked for it and goes on without it
 	Ahead, // it will be needed at the start (earlier sessions used it)
+	Spare, // the game asked for it, and does as well without it
 	Later, // it may be needed (a list's)
 };
 
@@ -40,6 +53,7 @@ struct Job {
 	Need                  need  = Need::Later; // (the pool's mutex: all of these)
 	uint64_t              order = 0;
 	State                 state = State::Queued;
+	bool                  first = false; // the first draw waits for it (psm_cache_prepare.mm First/ListFirst): the memory levels never hold it at 0
 };
 using Handle = std::shared_ptr<Job>;
 
@@ -70,6 +84,13 @@ inline uint32_t DefaultThreads() {
 	return static_cast<uint32_t>(std::clamp<int64_t>(want, v != nullptr ? 1 : 2, 12));
 }
 
+// The cores this process may use now (hw.activecpu: those that are on, not hw.ncpu). 0: unknown.
+inline uint32_t ActiveCores() {
+	int    cores = 0;
+	size_t size  = sizeof(cores);
+	return sysctlbyname("hw.activecpu", &cores, &size, nullptr, 0) == 0 && cores > 0 ? static_cast<uint32_t>(cores) : 0u;
+}
+
 class Pool {
 public:
 	explicit Pool(uint32_t threads): m_count(std::max(threads, 1u)) {}
@@ -78,10 +99,11 @@ public:
 	Pool& operator=(const Pool&) = delete;
 
 	// Any thread. After Stop(): the job is dropped.
-	Handle Submit(Need need, std::function<void()> work) {
-		auto job  = std::make_shared<Job>();
-		job->work = std::move(work);
-		job->need = need;
+	Handle Submit(Need need, std::function<void()> work, bool first = false) {
+		auto job   = std::make_shared<Job>();
+		job->work  = std::move(work);
+		job->need  = need;
+		job->first = first;
 		{
 			std::scoped_lock lock(m_mutex);
 			if (m_stop) {
@@ -169,6 +191,26 @@ public:
 	}
 	[[nodiscard]] uint32_t Threads() const { return m_count; }
 
+	// The memory controller's level (psm_memcap.h): how many builds may start while the process nears its memory limit.
+	// Builds that something waits for keep at least one; one the game waits for now always starts when no other such
+	// build runs. Tighter levels let what runs finish.
+	void SetMemLevel(MemCap::Level level) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_mem = level;
+		}
+		m_work.notify_all();
+	}
+	[[nodiscard]] MemCap::Level MemLevel() {
+		std::scoped_lock lock(m_mutex);
+		return m_mem;
+	}
+	// The count the memory levels are a part of: the boost while the game waits for all of it, else the threads.
+	[[nodiscard]] uint32_t FullCount() {
+		std::scoped_lock lock(m_mutex);
+		return m_boost != 0 ? m_boost : m_count;
+	}
+
 private:
 	using Key = std::pair<uint8_t, uint64_t>;
 	static Key  KeyOf(const Job& job) { return {static_cast<uint8_t>(job.need), job.order}; }
@@ -177,10 +219,46 @@ private:
 	// A build takes up to seconds and cannot be interrupted: one thread is kept for what the game
 	// asks for.
 	[[nodiscard]] bool MayStart() const {
+		return Pick() != m_queue.end();
+	}
+
+	// The queued job to start now, or end(). The head by order (need, then submit order), as before; except that while the
+	// memory controller holds background builds back, a job the first draw waits for (Job::first) is never held at 0: when
+	// the head may not start, the first such job behind it may (DRR load stall: they are what the held first draw waits on,
+	// and a background head must not starve them).
+	[[nodiscard]] std::map<Key, Handle>::const_iterator Pick() const {
 		if (m_queue.empty()) {
-			return false;
+			return m_queue.end();
 		}
-		if (m_boost != 0 || !IsAhead(*m_queue.begin()->second)) {
+		const auto head = m_queue.begin();
+		if (MayStartJob(*head->second)) {
+			return head;
+		}
+		if (m_mem != MemCap::Level::Full && !head->second->first) {
+			for (auto it = std::next(head); it != m_queue.end(); ++it) {
+				if (it->second->first && MayStartJob(*it->second)) {
+					return it;
+				}
+			}
+		}
+		return m_queue.end();
+	}
+
+	[[nodiscard]] bool MayStartJob(const Job& head) const {
+		if (m_mem != MemCap::Level::Full) {
+			const bool needed = head.need <= Need::Soon || head.first || (m_boost != 0 && head.need == Need::Ahead);
+			const auto cap    = MemCap::Cap(m_mem, m_boost != 0 ? m_boost : m_count, needed);
+			if (m_running >= cap && !(head.need == Need::Now && m_running_now == 0)) {
+				return false;
+			}
+			if (head.need == Need::Now && m_running_now == 0) {
+				return true; // (the game waits for it: past the boost and the kept thread too)
+			}
+		}
+		if (m_boost != 0) {
+			return m_running < m_boost; // (Boost() may lower it while threads run: they finish their item and wait)
+		}
+		if (!IsAhead(head)) {
 			return true;
 		}
 		return m_count == 1 ? m_ahead == 0 : m_ahead + 1 < m_count;
@@ -191,24 +269,29 @@ private:
 		auto qos = QOS_CLASS_UNSPECIFIED;
 		for (;;) {
 			Handle job;
-			bool   ahead = false, boost = false;
+			bool   ahead = false, boost = false, now = false;
 			{
 				std::unique_lock lock(m_mutex);
 				m_work.wait(lock, [&] { return m_stop || MayStart(); });
 				if (m_stop) {
 					return;
 				}
-				job = m_queue.begin()->second;
-				m_queue.erase(m_queue.begin());
+				const auto pick = Pick();
+				job             = pick->second;
+				m_queue.erase(pick);
 				job->state = Job::State::Running;
 				ahead      = IsAhead(*job);
 				m_ahead += ahead ? 1 : 0;
+				now = job->need == Need::Now;
+				m_running_now += now ? 1 : 0;
 				m_running++;
 				boost = m_boost != 0;
 			}
 			// (Metal's compiler service takes the caller's class: what may be needed runs beside
 			// the game, not instead of it.)
-			if (const auto want = job->need == Need::Later && !boost ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED; want != qos) {
+			// NPS5_PSM_BUILD_QOS=1 (wolvperf21): every build at USER_INITIATED, background ones too (Metal's compiler service
+			// takes the caller's class: at UTILITY it runs on the efficiency cores while the game fills the others).
+			if (const auto want = BuildQos::Want(job->need >= Need::Spare, boost, BuildQos::On()) ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY; want != qos) {
 				qos = want;
 				pthread_set_qos_class_self_np(want, 0);
 			}
@@ -218,6 +301,7 @@ private:
 				std::scoped_lock lock(m_mutex);
 				job->state = Job::State::Done;
 				m_ahead -= ahead ? 1 : 0;
+				m_running_now -= now ? 1 : 0;
 				m_running--;
 				m_done++;
 			}
@@ -230,7 +314,8 @@ private:
 	std::map<Key, Handle>    m_queue;
 	std::vector<std::thread> m_threads;
 	uint32_t                 m_count = 1, m_boost = 0, m_ahead = 0;
-	uint64_t                 m_order = 0, m_running = 0, m_done = 0;
+	uint64_t                 m_order = 0, m_running = 0, m_done = 0, m_running_now = 0;
+	MemCap::Level            m_mem = MemCap::Level::Full;
 	bool                     m_stop = false;
 };
 

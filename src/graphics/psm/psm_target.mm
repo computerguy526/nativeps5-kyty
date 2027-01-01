@@ -1,7 +1,14 @@
 // psm: CB/DB registers -> render targets, fast clears and colour/depth block operations.
 // The register rules are those of host_gpu/renderer/{colorRenderTarget,depthRenderTarget}.cpp.
 
+#include "graphics/psm/psm_depth_use.h"
+
+#include <cstdlib>
+#include <cstring>
+
 #include "graphics/psm/psm_target.h"
+#include "graphics/psm/psm_maskcopy.h"
+#include "graphics/psm/psm_metarules.h"
 #include "graphics/psm/psm_dump.h"
 
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -11,17 +18,48 @@
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_format.h"
+#include "graphics/psm/psm_htile_expand.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_pass.h"
+#include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target_internal.h"
+#include "graphics/psm/psm_texture_limits.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <map>
 
 namespace Libs::Graphics::Psm {
+
+// NPS5_PSM_TARGET_LIMITS (psm_texture_limits.h, default off): a target's slice max beyond Metal's array limit is
+// clamped to it; a texture descriptor still over a limit is refused instead of aborting the process.
+static std::atomic<int> g_target_limits {-1};
+bool TargetLimits() {
+	int on = g_target_limits.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_TARGET_LIMITS", false) ? 1 : 0;
+		g_target_limits.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetTargetLimitsForTest(int on) noexcept {
+	g_target_limits.store(on, std::memory_order_relaxed);
+}
+static std::atomic<uint32_t> g_target_limit_notes {0};
+void NoteTargetLimit(uint64_t address, const char* what, uint32_t asked, uint32_t kept) {
+	if (g_target_limit_notes.fetch_add(1, std::memory_order_relaxed) < 16) {
+		PSM_LOG("target limit #%u: %s target 0x%llx slice max %u -> %u (Metal array limit %u)",
+		        g_target_limit_notes.load(std::memory_order_relaxed), what, (unsigned long long)address, asked, kept,
+		        TextureLimits::MaxLayers);
+	}
+}
+uint32_t TargetLimitNotesForTest() noexcept {
+	return g_target_limit_notes.load(std::memory_order_relaxed);
+}
+
 
 namespace {
 
@@ -81,6 +119,13 @@ bool BuildColor(const HW::RenderTarget& rt, uint32_t mask, ColorAttachment& out,
 	uint32_t       last   = rt.view.last_array_slice_index;
 	if (volume) {
 		last = std::min(last, std::max(depth >> mip, 1u) - 1u);
+	} else if (last >= TextureLimits::MaxLayers && TargetLimits()) {
+		const uint32_t asked = last;
+		if (!TextureLimits::ClampTargetSlices(rt.view.base_array_slice_index, last)) {
+			why = "target: colour layers";
+			return false;
+		}
+		NoteTargetLimit(rt.base.addr, "colour", asked, last);
 	}
 	const uint32_t first = std::min(rt.view.base_array_slice_index, last);
 
@@ -130,16 +175,34 @@ bool BuildColor(const HW::RenderTarget& rt, uint32_t mask, ColorAttachment& out,
 	return true;
 }
 
+// KYTY_DEPTH_COMPRESS_DISABLE_BIND=1 (Rayman, off otherwise): a draw that only expands a cleared HTILE depth image (depth and stencil
+// tests off, DEPTH_COMPRESS_DISABLE set) still has its depth target bound, so that the pending fast clear lands. Left out, the
+// 1x1 stand-in shadow map of levels without sun is never cleared and a later read gives 0 where it should give "lit" (white
+// light bars). The decision is the normal renderer's own (depthTargetActive.h).
+bool CompressDisableBind() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_DEPTH_COMPRESS_DISABLE_BIND");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
+
 bool DepthActive(const HW::Context& hw) {
 	const auto& z           = hw.GetDepthRenderTarget();
 	const auto& rc          = hw.GetRenderControl();
 	const auto& dc          = hw.GetDepthControl();
 	const bool  has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
-	const bool  depth =
-	    dc.z_enable || dc.depth_bounds_enable || rc.depth_clear_enable || rc.copy_depth_to_color;
-	const bool stencil =
-	    has_stencil && (dc.stencil_enable || rc.stencil_clear_enable || rc.copy_stencil_to_color);
-	return depth || stencil;
+	const DepthUse use {dc.z_enable,
+	                    dc.depth_bounds_enable,
+	                    dc.stencil_enable,
+	                    rc.depth_clear_enable,
+	                    rc.stencil_clear_enable,
+	                    rc.copy_depth_to_color,
+	                    rc.copy_stencil_to_color,
+	                    rc.depth_compress_disable,
+	                    z.z_info.htile_acceleration,
+	                    has_stencil};
+	return DepthTargetUsed(use, CompressDisableBind());
 }
 
 bool StencilFaceWrites(uint8_t func, uint8_t mask, uint8_t write_mask, uint8_t fail, uint8_t zpass,
@@ -172,6 +235,14 @@ bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, c
 		why = "target: depth state";
 		return false;
 	}
+	uint32_t slice_max = z.depth_view.slice_max;
+	if (slice_max >= TextureLimits::MaxLayers && TargetLimits()) {
+		if (!TextureLimits::ClampTargetSlices(z.depth_view.slice_start, slice_max)) {
+			why = "target: depth layers";
+			return false;
+		}
+		NoteTargetLimit(address, "depth", z.depth_view.slice_max, slice_max);
+	}
 	const auto mip  = z.depth_view.current_mip_level;
 	auto&      s    = out.surface;
 	s.address       = address;
@@ -179,7 +250,7 @@ bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, c
 	s.tile          = Prospero::TileMode::kDepth;
 	s.width         = std::max((uint32_t {z.size.x_max} + 1u) >> mip, 1u);
 	s.height        = std::max((uint32_t {z.size.y_max} + 1u) >> mip, 1u);
-	s.layers        = z.depth_view.slice_max + 1u;
+	s.layers        = slice_max + 1u;
 	s.samples       = samples;
 	s.is_depth      = true;
 	if (s.width > 16384 || s.height > 16384) {
@@ -190,7 +261,7 @@ bool BuildDepth(const HW::Context& hw, bool write_bases, DepthAttachment& out, c
 	out.pixel_format      = z16 ? PixelDepth16Unorm : PixelDepth32Float;
 	out.bytes_per_element = z16 ? 2 : 4;
 	out.base_layer        = z.depth_view.slice_start;
-	out.layer_count       = z.depth_view.slice_max - z.depth_view.slice_start + 1u;
+	out.layer_count       = slice_max - z.depth_view.slice_start + 1u;
 	out.has_stencil =
 	    z.stencil_info.format == Prospero::StencilFormat::k8UInt && stencil_address != 0;
 	if (out.has_stencil) {
@@ -480,6 +551,11 @@ bool FullOverwriteState(const HW::Context& hw, const PassInfo& pass) {
 
 namespace {
 
+struct Fill {
+	uint64_t address = 0, size = 0;
+	bool     word_known = false;
+	uint32_t word       = 0;
+};
 struct MetaRange {
 	uint64_t size   = 0;
 	MetaKind kind   = MetaKind::None;
@@ -489,11 +565,12 @@ struct MetaRange {
 	bool     word_known = false;
 	uint32_t word       = 0;
 	uint32_t fills = 0, taken = 0, missed = 0; // NPS5_PSM_CLEAR_LOG: since the last summary
-};
-struct Fill {
-	uint64_t address = 0, size = 0;
-	bool     word_known = false;
-	uint32_t word       = 0;
+	uint64_t use_frame = 0;                    // the last frame a pass bound its image (META_DROP_COVERED)
+	uint64_t fill_address = 0, fill_size = 0;  // the memory of the last write that armed a clear (META_KIND_KEEP)
+	uint64_t fill_bits = 0; // the slices that write armed (this layout): one taken or disarmed since = the memory says more than it
+	// NPS5_PSM_META_LAST_WRITE: the newest write that touched the range without covering a slice of its layout (it is
+	// another image's compression data by now, of another size); size 0: none since the last write that did cover one.
+	Fill part;
 };
 
 // By metadata base address. A few dozen entries a title.
@@ -503,6 +580,58 @@ std::map<uint64_t, MetaRange> g_meta;
 std::array<Fill, 64> g_fills;
 uint32_t             g_fill_next = 0;
 uint32_t             g_armed     = 0; // ranges with a pending clear
+
+uint64_t FrameNumber();
+// psm_metarules.h: the Vulkan path's transient-memory rules (default off).
+struct MetaRuleWords {
+	bool size = false, covered = false, alias = false;
+	bool fill_size = false, covered_all = false, fill_supersedes = false; // v2ray 12-14
+	MetaRuleWords() { Reload(); }
+	void Reload() {
+		fill_size       = EnvBool("NPS5_PSM_FILL_SIZE_RULE", false);
+		covered_all     = EnvBool("NPS5_PSM_META_DROP_COVERED_ALL", false);
+		fill_supersedes = EnvBool("NPS5_PSM_FILL_WRITE_SUPERSEDES", false);
+		size    = EnvBool("NPS5_PSM_META_SIZE_RULE", false);
+		covered = EnvBool("NPS5_PSM_META_DROP_COVERED", false);
+		alias   = EnvBool("NPS5_PSM_ALIAS_WRITE_SUPERSEDES", false);
+	}
+};
+MetaRuleWords& RuleWords() {
+	static MetaRuleWords words;
+	return words;
+}
+bool MetaSizeRule() {
+	return RuleWords().size;
+}
+bool MetaDropCovered() {
+	return RuleWords().covered || RuleWords().covered_all;
+}
+// META_DROP_COVERED(_ALL): whether this range is stale under the write (HTILE only unless _ALL).
+bool CoveredRangeStale(MetaKind kind, uint64_t address, uint64_t size, uint64_t base, uint64_t use_frame) {
+	return RuleWords().covered_all ? MetaRules::CoveredStaleAnyKind(address, size, base, use_frame, FrameNumber())
+	                               : MetaRules::CoveredStale(kind == MetaKind::Htile, address, size, base, use_frame,
+	                                                         FrameNumber());
+}
+bool AliasWriteSupersedes() {
+	return RuleWords().alias;
+}
+uint32_t g_meta_dropped = 0; // ranges the two meta rules dropped (log)
+
+void DropMeta(std::map<uint64_t, MetaRange>::iterator it, const char* why, uint64_t address, uint64_t size) {
+	if (SurfLogHits(it->first, it->second.size) || g_meta_dropped < 16) [[unlikely]] {
+		PSM_LOG("meta rule (%s) p%llu: range 0x%llx %s+0x%llx dropped by the write 0x%llx+0x%llx (bound p%llu)", why,
+		        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+		        (unsigned long long)it->first, it->second.kind == MetaKind::Htile ? "HTILE" : it->second.kind == MetaKind::Dcc ? "DCC" : "CMASK",
+		        (unsigned long long)it->second.size, (unsigned long long)address, (unsigned long long)size,
+		        (unsigned long long)it->second.use_frame);
+	}
+	g_meta_dropped++;
+	if (it->second.armed != 0) {
+		g_armed--;
+	}
+	g_meta.erase(it);
+}
+
 
 uint64_t SliceBits(uint32_t slices) {
 	return slices >= 64 ? ~uint64_t {0} : (uint64_t {1} << slices) - 1u;
@@ -553,24 +682,46 @@ void NoteMissedClear(uint64_t base, uint32_t kind, uint32_t word) {
 	        static_cast<unsigned long long>(base), kind, word, ClearLogImages(base).c_str());
 }
 
+const char* KindName(MetaKind kind) {
+	return kind == MetaKind::Htile ? "HTILE" : kind == MetaKind::Dcc ? "DCC" : kind == MetaKind::Cmask ? "CMASK" : "?";
+}
+
+unsigned long long Presents() {
+	return static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed));
+}
+
+// NPS5_PSM_META_KIND_KEEP: a clear kept across a kind change of its range (first 16 lines, and in the surface log window).
+void NoteMetaKindKept(uint64_t base, MetaKind from, MetaKind to, uint64_t bits) {
+	const auto n = ++g_counters.meta_kind_kept;
+	if (n <= 16 || SurfLogHits(base, 1)) [[unlikely]] {
+		PSM_LOG("meta kind keep #%llu p%llu: 0x%llx %s -> %s keeps its armed clear (slices %llx)", static_cast<unsigned long long>(n),
+		        Presents(), static_cast<unsigned long long>(base), KindName(from), KindName(to),
+		        static_cast<unsigned long long>(bits));
+	}
+}
+
 // Applies a write to one range; true when it changed the range's state.
 void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
-	const uint32_t slices = std::clamp(range.slices, 1u, 64u);
-	const uint64_t slice  = std::max<uint64_t>(range.size / slices, 1);
-	uint64_t       bits   = 0;
-	for (uint32_t i = 0; i < slices; i++) {
-		const uint64_t begin = base + i * slice;
-		const uint64_t end   = begin + slice;
-		const uint64_t lo    = std::max(begin, fill.address);
-		const uint64_t hi    = std::min(end, fill.address + fill.size);
-		// The computed metadata size is padded to blocks; the game clears what it uses of it.
-		if (hi > lo && (hi - lo) * 2u >= slice) {
-			bits |= uint64_t {1} << i;
+	const uint64_t armed_before = range.armed;
+	struct Said {
+		uint64_t base; const MetaRange& range; const Fill& fill; const uint64_t& before;
+		~Said() {
+			if (SurfLogHits(base, range.size)) [[unlikely]] {
+				PSM_LOG("surf p%llu meta fill 0x%llx %s+0x%llx slices %u%s: write 0x%llx+0x%llx word %d %08x, armed %llx -> %llx",
+				        Presents(), (unsigned long long)base, KindName(range.kind), (unsigned long long)range.size, range.slices,
+				        range.target ? " target" : "", (unsigned long long)fill.address, (unsigned long long)fill.size,
+				        fill.word_known ? 1 : 0, fill.word, (unsigned long long)before, (unsigned long long)range.armed);
+			}
 		}
-	}
+	} said {base, range, fill, armed_before};
+	const uint64_t bits = MetaRules::CoveredSlices(base, range.size, range.slices, fill.address, fill.size);
 	if (bits == 0) {
+		if (MetaLastWrite() && fill.size != 0 && fill.address < base + range.size && fill.address + fill.size > base) {
+			range.part = fill; // (RegisterMeta: what the memory says once it is read as another layout)
+		}
 		return;
 	}
+	range.part  = {};
 	const bool was = range.armed != 0;
 	if (WordClears(range.kind, fill.word_known, fill.word)) {
 		range.fills++;
@@ -579,8 +730,11 @@ void ApplyFill(uint64_t base, MetaRange& range, const Fill& fill) {
 			NoteMissedClear(base, static_cast<uint32_t>(range.kind), fill.word);
 		}
 		range.armed |= bits;
-		range.word_known = fill.word_known;
-		range.word       = fill.word;
+		range.word_known   = fill.word_known;
+		range.word         = fill.word;
+		range.fill_address = fill.address;
+		range.fill_size    = fill.size;
+		range.fill_bits    = bits;
 	} else {
 		range.armed &= ~bits;
 	}
@@ -774,12 +928,29 @@ bool MetaPeek() {
 
 } // namespace
 
+// HTILEs as the depth block leaves them (psm_htile_expand.h).
+namespace {
+
+HtileExpand::Tracker& HtileTracker() {
+	static auto* tracker = new HtileExpand::Tracker; // recording thread
+	return *tracker;
+}
+
+uint64_t g_htile_expands = 0;
+
+} // namespace
+
 void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_t word) {
 	if (size == 0 || address == 0) {
 		return;
 	}
+	HtileTracker().Written(address, size);
 	Fill fill {address, size, word_known, word};
 	const Fill told = fill;
+	if (SurfLogHits(address, size)) [[unlikely]] {
+		PSM_LOG("surf p%llu metadata write 0x%llx+0x%llx word %d %08x", Presents(), (unsigned long long)address,
+		        (unsigned long long)size, word_known ? 1 : 0, word);
+	}
 	if (DumpBusy()) [[unlikely]] {
 		PSM_LOG("cslog metadata write 0x%llx+0x%llx word %d %08x meta %d", static_cast<unsigned long long>(address),
 		        static_cast<unsigned long long>(size), word_known ? 1 : 0, word, IsMetadataRange(address, size) ? 1 : 0);
@@ -820,13 +991,22 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	bool       known = false;
 	// Ranges start at their key; a fill can start up to a few MiB below one (one fill over several
 	// targets' metadata), and inside one (a slice).
-	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
+	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size;) {
 		if (it->first + it->second.size > address) {
 			known = true;
+			if (MetaSizeRule() && MetaRules::OversizedAtBase(address, size, it->first, it->second.size)) {
+				DropMeta(it++, "size", address, size);
+				continue;
+			}
+			if (MetaDropCovered() && CoveredRangeStale(it->second.kind, address, size, it->first, it->second.use_frame)) {
+				DropMeta(it++, "covered", address, size);
+				continue;
+			}
 			// (what a word that is not known may be is a guess for targets: kernels write all kinds of things to the
 			// memory of an image that a frame does not use)
 			ApplyFill(it->first, it->second, it->second.target ? fill : told);
 		}
+		++it;
 	}
 	if (known) {
 		g_counters.meta_writes++;
@@ -836,6 +1016,50 @@ void NoteMetadataWrite(uint64_t address, uint64_t size, bool word_known, uint32_
 	if (word_known && size <= (uint64_t {8} << 20u)) {
 		g_fills[g_fill_next++ % g_fills.size()] = fill;
 	}
+}
+
+uint32_t NoteMetadataCopy(uint64_t address, uint64_t size, uint64_t source, uint32_t mask) {
+	if (size == 0 || address == 0 || source == 0) {
+		return 0;
+	}
+	std::vector<uint32_t> words;
+	uint32_t              noted = 0;
+	for (auto it = g_meta.begin(); it != g_meta.end() && it->first < address + size; ++it) {
+		auto& range = it->second;
+		if (it->first + range.size <= address) {
+			continue;
+		}
+		const uint32_t slices = std::clamp(range.slices, 1u, 64u);
+		const uint64_t slice  = std::max<uint64_t>(range.size / slices, 1);
+		for (uint32_t i = 0; i < slices; i++) {
+			const uint64_t lo = (std::max(it->first + i * slice, address) + 3u) & ~uint64_t {3};
+			const uint64_t hi = std::min(it->first + (i + 1) * slice, address + size) & ~uint64_t {3};
+			uint64_t       from = 0;
+			if (hi <= lo || !MaskCopy::SourceRun(mask, (lo - address) / 4u, (hi - lo) / 4u, from)) {
+				continue;
+			}
+			words.resize((hi - lo) / 4u);
+			if (!Memory::Read(source + from * 4u, words.data(), hi - lo)) {
+				continue;
+			}
+			Fill       fill {lo, hi - lo, true, 0xffffffffu}; // mixed: a copy, no clear
+			const bool one = MaskCopy::UniformWord(words, fill.word);
+			static const int64_t lines = EnvInt("NPS5_PSM_META_MASKCOPY_LOG", 0);
+			if (static int64_t logged = 0; logged < lines) {
+				logged++;
+				PSM_LOG("metadata copy f%llu: 0x%llx kind %u slice %u/%u: %s %08x, armed %llx",
+				        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+				        static_cast<unsigned long long>(it->first), static_cast<unsigned>(range.kind), i, slices,
+				        one ? "word" : "mixed, first", one ? fill.word : words[0], static_cast<unsigned long long>(range.armed));
+			}
+			ApplyFill(it->first, range, fill);
+			noted++;
+		}
+	}
+	if (noted != 0) {
+		g_counters.meta_writes++;
+	}
+	return noted;
 }
 
 namespace {
@@ -858,6 +1082,38 @@ bool LastMetadataFill(uint64_t address, uint64_t size, uint32_t& word) {
 		}
 	}
 	return false;
+}
+
+// --- HTILE as the depth block leaves it (psm_htile_expand.h) -------------------------------------
+
+bool HtileExpandOn() {
+	static const bool on = EnvBool("NPS5_PSM_HTILE_EXPAND", false);
+	return on;
+}
+
+void NoteHtileDrawn(const SurfaceMeta& meta) {
+	if (meta.kind == MetaKind::Htile && HtileExpandOn()) [[unlikely]] {
+		HtileTracker().Drawn(meta.address, meta.size, meta.stencil_compressed);
+	}
+}
+
+uint32_t ExpandHtileBeforeUse(uint64_t address, uint64_t size) {
+	auto& tracker = HtileTracker();
+	if (!tracker.AnyPending()) [[likely]] {
+		return 0;
+	}
+	return tracker.Take(address, size, [](const HtileExpand::Fill& fill) {
+		const bool done = Sync::FillOwn(fill.address, fill.size, fill.word);
+		if (g_htile_expands++ < 8) {
+			PSM_LOG("htile expand: 0x%llx+0x%llx word %08x before a kernel reads it (drawn since its last clear)%s",
+			        static_cast<unsigned long long>(fill.address), static_cast<unsigned long long>(fill.size),
+			        fill.word, done ? "" : ": NOT MAPPED");
+		}
+	});
+}
+
+uint64_t HtileExpands() {
+	return g_htile_expands;
 }
 
 bool IsMetadataRange(uint64_t address, uint64_t size) {
@@ -883,6 +1139,7 @@ struct SurfaceFill {
 };
 std::map<uint64_t, SurfaceFill> g_surface_fills; // by surface base
 std::map<uint64_t, uint64_t>    g_target_bytes;  // bases of targets -> the least bytes they use
+std::map<uint64_t, uint64_t>    g_target_frame;  // bases of targets -> the last frame a pass bound them (FILL_SIZE_RULE)
 
 uint64_t FrameNumber() {
 	return GetCounters().presents.load(std::memory_order_relaxed);
@@ -950,6 +1207,18 @@ uint32_t FillBytes(uint32_t pixel_format) {
 	return 0;
 }
 
+// NPS5_PSM_FILL_OTHERS=0 (1): a fill arms no clear of the targets that lie inside it further on (only of the one at its start).
+// NPS5_PSM_FILL_AGE=<frames> (2): how many frames later an armed surface fill is still taken.
+// NPS5_PSM_FILL_SUPERSEDE=1 (0): the GPU writing another image over an armed range ends that arm (the fill is not the last writer).
+bool FillOthers() {
+	static const bool on = EnvBool("NPS5_PSM_FILL_OTHERS", true);
+	return on;
+}
+uint64_t FillAge() {
+	static const uint64_t age = static_cast<uint64_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_FILL_AGE", 2), 0, 2));
+	return age;
+}
+
 int64_t FillClearMode() {
 	static const int64_t mode = EnvInt("NPS5_PSM_FILL_CLEAR", 1);
 	return mode;
@@ -969,6 +1238,10 @@ void SurfaceBytes(uint64_t width, uint64_t height, uint64_t depth, uint32_t byte
 }
 
 void ArmSurfaceFill(uint64_t base, uint64_t size, uint32_t word) {
+	if (SurfLogHits(base, size)) [[unlikely]] {
+		PSM_LOG("surf p%llu surface fill ARMED 0x%llx+0x%llx word %08x", Presents(), (unsigned long long)base,
+		        (unsigned long long)size, word);
+	}
 	g_surface_fills[base] = {size, word, FrameNumber()};
 	g_counters.fills_armed++;
 }
@@ -1029,6 +1302,50 @@ void NoteTargetSurface(const SurfaceDesc& surface, uint32_t bytes_per_element) {
 	SurfaceBytes(surface.width, surface.height, surface.depth, bytes_per_element, surface.samples,
 	             least, most);
 	g_target_bytes[surface.address] = least;
+	g_target_frame[surface.address] = FrameNumber();
+}
+
+static std::atomic<int> g_meta_kind_keep {-1};
+bool MetaKindKeep() {
+	int on = g_meta_kind_keep.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_META_KIND_KEEP", false) ? 1 : 0;
+		g_meta_kind_keep.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetMetaKindKeepForTest(int on) noexcept {
+	g_meta_kind_keep.store(on, std::memory_order_relaxed);
+}
+
+static std::atomic<int> g_meta_last_write {-1};
+bool MetaLastWrite() {
+	int on = g_meta_last_write.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_META_LAST_WRITE", false) ? 1 : 0;
+		g_meta_last_write.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetMetaLastWriteForTest(int on) noexcept {
+	g_meta_last_write.store(on, std::memory_order_relaxed);
+}
+
+static std::atomic<int> g_meta_over_fill {-1};
+bool MetaOverFill() {
+	int on = g_meta_over_fill.load(std::memory_order_relaxed);
+	if (on < 0) {
+		on = EnvBool("NPS5_PSM_META_OVER_FILL", false) ? 1 : 0;
+		g_meta_over_fill.store(on, std::memory_order_relaxed);
+	}
+	return on == 1;
+}
+void SetMetaOverFillForTest(int on) noexcept {
+	g_meta_over_fill.store(on, std::memory_order_relaxed);
+}
+
+bool DropSurfaceFill(uint64_t address) {
+	return !g_surface_fills.empty() && g_surface_fills.erase(address) != 0;
 }
 
 bool SurfaceFillPending(uint64_t address) {
@@ -1046,12 +1363,17 @@ bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t
 	}
 	const auto fill = it->second;
 	g_surface_fills.erase(it);
+	if (SurfLogHits(surface.address, fill.size)) [[unlikely]] {
+		PSM_LOG("surf p%llu surface fill TAKEN by a pass 0x%llx %ux%u pf %u word %08x armed at p%llu", Presents(),
+		        (unsigned long long)surface.address, surface.width, surface.height, pixel_format, fill.word,
+		        (unsigned long long)fill.frame);
+	}
 	uint64_t least = 0;
 	uint64_t most  = 0;
 	SurfaceBytes(surface.width, surface.height, surface.depth, FillBytes(pixel_format),
 	             surface.samples, least, most);
 	if (mip != 0 || base_layer != 0 || layer_count != 1 || surface.levels != 1 || surface.volume ||
-	    least == 0 || fill.size < least || FrameNumber() - fill.frame > 2 ||
+	    least == 0 || fill.size < least || FrameNumber() - fill.frame > FillAge() ||
 	    !DecodeFillWord(pixel_format, fill.word, out)) {
 		return false;
 	}
@@ -1059,16 +1381,54 @@ bool TakeSurfaceFill(const SurfaceDesc& surface, uint32_t pixel_format, uint32_t
 	return true;
 }
 
+static uint32_t g_fill_rule_logs = 0; // NPS5_PSM_FILL_SIZE_RULE log lines
+
 bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 	if (FillClearMode() == 0 || address == 0 || size < 4096) {
 		return false;
 	}
 	const auto frame = FrameNumber();
-	std::erase_if(g_surface_fills, [&](const auto& e) { return frame - e.second.frame > 2; });
+	std::erase_if(g_surface_fills, [&](const auto& e) { return frame - e.second.frame > FillAge(); });
 	const uint64_t end    = address + size;
+	// NPS5_PSM_FILL_WRITE_SUPERSEDES (v2ray): the older armed fills under this one hold older bytes; it arms again what it
+	// arms itself below.
+	if (RuleWords().fill_supersedes && !g_surface_fills.empty()) {
+		for (auto it = g_surface_fills.begin(); it != g_surface_fills.end();) {
+			const auto own    = g_target_bytes.find(it->first);
+			const auto extent = own != g_target_bytes.end() && own->second != 0 ? std::min(own->second, it->second.size)
+			                                                                    : it->second.size;
+			if (MetaRules::FillEndsOlderFill(it->first, extent, address, size)) {
+				it = g_surface_fills.erase(it);
+				g_counters.fill_rules++;
+			} else {
+				++it;
+			}
+		}
+	}
+	// NPS5_PSM_FILL_SIZE_RULE (v2ray): larger than the compression data at its base = another image's buffer write.
+	const bool size_rule = RuleWords().fill_size;
+	if (size_rule) {
+		const auto meta = g_meta.find(address);
+		if (meta != g_meta.end() && MetaRules::OversizedAtBase(address, size, meta->first, meta->second.size)) {
+			g_counters.fill_rules++;
+			if (g_fill_rule_logs++ < 16) {
+				PSM_LOG("fill size rule p%llu: fill 0x%llx+0x%llx over metadata 0x%llx+0x%llx: a buffer write, nothing armed",
+				        (unsigned long long)FrameNumber(), (unsigned long long)address, (unsigned long long)size,
+				        (unsigned long long)meta->first, (unsigned long long)meta->second.size);
+			}
+			return false;
+		}
+	}
 	uint32_t       others = 0;
-	for (auto it = g_target_bytes.upper_bound(address);
+	for (auto it = FillOthers() ? g_target_bytes.upper_bound(address) : g_target_bytes.end();
 	     it != g_target_bytes.end() && it->first < end; ++it) {
+		if (size_rule) {
+			const auto used = g_target_frame.find(it->first);
+			if (used != g_target_frame.end() && MetaRules::OtherTargetLive(used->second, frame)) {
+				g_counters.fill_rules++;
+				continue;
+			}
+		}
 		if (it->second <= end - it->first) {
 			ArmSurfaceFill(it->first, end - it->first, word);
 			others++;
@@ -1103,6 +1463,89 @@ bool ConsumeSurfaceFill(uint64_t address, uint64_t size, uint32_t word) {
 	return true;
 }
 
+void SurfLogMeta(const char* why, uint64_t address, uint64_t size) {
+	for (const auto& [base, range]: g_meta) {
+		if (base < address + size && address < base + range.size) {
+			PSM_LOG("  %s: metadata 0x%llx %s+0x%llx slices %u%s armed %llx word %d %08x", why, (unsigned long long)base,
+			        KindName(range.kind), (unsigned long long)range.size, range.slices, range.target ? " target" : "",
+			        (unsigned long long)range.armed, range.word_known ? 1 : 0, range.word);
+		}
+	}
+	for (const auto& [base, fill]: g_surface_fills) {
+		if (base < address + size && address < base + fill.size) {
+			PSM_LOG("  %s: surface fill pending 0x%llx+0x%llx word %08x armed p%llu", why, (unsigned long long)base,
+			        (unsigned long long)fill.size, fill.word, (unsigned long long)fill.frame);
+		}
+	}
+}
+
+bool FillSupersede() {
+	static const bool on = EnvBool("NPS5_PSM_FILL_SUPERSEDE", false);
+	return on;
+}
+
+uint32_t NoteImageWritten(uint64_t address, uint64_t size) {
+	if (size == 0) {
+		return 0;
+	}
+	if (MetaDropCovered()) {
+		for (auto it = g_meta.upper_bound(address); it != g_meta.end() && it->first < address + size;) {
+			if (CoveredRangeStale(it->second.kind, address, size, it->first, it->second.use_frame)) {
+				DropMeta(it++, "covered by an image", address, size);
+			} else {
+				++it;
+			}
+		}
+	}
+	if (g_surface_fills.empty() || !(FillSupersede() || AliasWriteSupersedes())) {
+		return 0;
+	}
+	uint32_t dropped = 0;
+	for (auto it = g_surface_fills.begin(); it != g_surface_fills.end();) {
+		// The armed surface's own bytes (a base's arm records the whole fill, which covers the others' memory too).
+		const auto own    = g_target_bytes.find(it->first);
+		const auto extent = own != g_target_bytes.end() && own->second != 0 ? std::min(own->second, it->second.size)
+		                                                                    : it->second.size;
+		if (MetaRules::FillSuperseded(it->first, extent, address, size)) {
+			if (SurfLogHits(it->first, it->second.size)) [[unlikely]] {
+				PSM_LOG("surf p%llu surface fill ENDED 0x%llx: image 0x%llx+0x%llx written over it", Presents(),
+				        (unsigned long long)it->first, (unsigned long long)address, (unsigned long long)size);
+			}
+			it = g_surface_fills.erase(it);
+			dropped++;
+		} else {
+			++it;
+		}
+	}
+	return dropped;
+}
+
+bool ClearWithFillWord(id<MTLTexture> texture, uint64_t address, uint32_t word) {
+	// A render pass clears one level of one slice: an image with more levels or slices would keep stale ones while the
+	// caller takes all of it as current (rev-psm 12-13). Those take the bytes instead (the caller's ordered upload).
+	if (texture == nil || (texture.usage & MTLTextureUsageRenderTarget) == 0 || texture.sampleCount != 1 ||
+	    texture.textureType != MTLTextureType2D || texture.mipmapLevelCount != 1 || texture.arrayLength != 1) {
+		return false;
+	}
+	double     value[4];
+	const auto format = static_cast<uint32_t>(texture.pixelFormat);
+	if (format == PixelDepth32Float || format == PixelDepth16Unorm || format == PixelStencil8 ||
+	    !DecodeFillWord(format, word, value)) {
+		return false;
+	}
+	EndPass(EndReason::Clear);
+	MTLRenderPassDescriptor* rp       = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].clearColor  = MTLClearColorMake(value[0], value[1], value[2], value[3]);
+	rp.colorAttachments[0].texture     = texture;
+	rp.colorAttachments[0].loadAction  = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	(void)BeginRenderPass(rp);
+	EndRenderPass();
+	(void)address;
+	g_counters.fill_clears++;
+	return true;
+}
+
 void MaterializeSurfaceFill(id<MTLTexture> base) {
 	if (g_surface_fills.empty() || base == nil) {
 		return;
@@ -1114,9 +1557,13 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 		const auto address = it->first;
 		const auto fill    = it->second;
 		g_surface_fills.erase(it);
+		if (SurfLogHits(address, fill.size)) [[unlikely]] {
+			PSM_LOG("surf p%llu surface fill MADE (sampled) 0x%llx word %08x armed at p%llu", Presents(),
+			        (unsigned long long)address, fill.word, (unsigned long long)fill.frame);
+		}
 		double     value[4];
 		const auto format = static_cast<uint32_t>(base.pixelFormat);
-		if (FrameNumber() - fill.frame > 2 || !DecodeFillWord(format, fill.word, value)) {
+		if (FrameNumber() - fill.frame > FillAge() || !DecodeFillWord(format, fill.word, value)) {
 			return;
 		}
 		EndPass(EndReason::Clear);
@@ -1138,7 +1585,10 @@ void MaterializeSurfaceFill(id<MTLTexture> base) {
 		a.storeAction = MTLStoreActionStore;
 		(void)BeginRenderPass(rp);
 		EndRenderPass();
-		MarkTargetWritten(address);
+		// The texture that was cleared, not the target acquired last at the address: another format's surface of the same
+		// memory would become the newest write without holding it (raylive 12-15: a kernel's RG11B10 storage image got the
+		// fill, the RGB10A2 target of that place was marked, and the kernel's output was sampled from it - pink noise).
+		MarkImageWritten(address, base);
 		g_counters.fill_clears++;
 		return;
 	}
@@ -1151,16 +1601,61 @@ void RegisterMeta(const SurfaceMeta& meta, uint32_t slices, bool past) {
 	const auto [it, inserted] = g_meta.try_emplace(meta.address);
 	auto& range               = it->second;
 	range.target |= past;
+	range.use_frame = FrameNumber();
 	if (!inserted && range.kind == meta.kind && range.size >= meta.size) {
 		return;
 	}
-	if (range.armed != 0 && range.kind != meta.kind) {
-		range.armed = 0;
+	// NPS5_PSM_META_LAST_WRITE: a write newer than the one that armed the range touched it without covering a slice of the
+	// old layout (the new image's own clear of its smaller compression data). The memory holds that write now: the old arm
+	// is not kept, and the write arms the new layout when its word clears for the new kind.
+	const Fill part = MetaLastWrite() && range.kind != meta.kind ? std::exchange(range.part, {}) : Fill {};
+	if (range.armed != 0 && range.kind != meta.kind && part.size != 0) {
+		range.armed     = 0;
+		range.fill_bits = 0;
 		g_armed--;
 	}
+	if (range.armed != 0 && range.kind != meta.kind) {
+		// NPS5_PSM_META_KIND_KEEP: the same memory is another image's compression data now (a transient heap lays
+		// its images out anew). What that memory says is what the last write left: a clear for the new kind too when
+		// the word clears for it and the write covered its slices. Only while every slice that write armed is still armed: a
+		// slice taken since (a pass made the clear and drew) or written over since says the memory no longer holds that clear.
+		const uint64_t keep =
+		    MetaKindKeep() && WordClears(meta.kind, range.word_known, range.word) && range.fill_bits != 0 &&
+		            (range.armed & range.fill_bits) == range.fill_bits
+		        ? MetaRules::CoveredSlices(meta.address, meta.size, std::max(slices, 1u), range.fill_address, range.fill_size)
+		        : 0;
+		if (keep != 0) [[unlikely]] {
+			NoteMetaKindKept(meta.address, range.kind, meta.kind, keep);
+		}
+		range.armed     = keep;
+		range.fill_bits = keep; // (in the new layout)
+		if (keep == 0) {
+			g_armed--;
+		}
+	}
+	const MetaKind kind_before = range.kind;
 	range.kind   = meta.kind;
 	range.size   = meta.size;
 	range.slices = std::max(slices, 1u);
+	if (part.size != 0 && WordClears(meta.kind, part.word_known, part.word)) {
+		const uint64_t bits = MetaRules::CoveredSlices(meta.address, meta.size, range.slices, part.address, part.size);
+		if (bits != 0) {
+			g_armed += range.armed == 0 ? 1u : 0u;
+			range.armed |= bits;
+			range.word_known   = part.word_known;
+			range.word         = part.word;
+			range.fill_address = part.address;
+			range.fill_size    = part.size;
+			range.fill_bits    = bits;
+			const auto n       = ++g_counters.meta_last_write;
+			if (n <= 16 || SurfLogHits(meta.address, 1)) [[unlikely]] {
+				PSM_LOG("meta last write #%llu p%llu: 0x%llx %s -> %s takes the write 0x%llx+0x%llx word %08x (slices %llx)",
+				        static_cast<unsigned long long>(n), Presents(), static_cast<unsigned long long>(meta.address),
+				        KindName(kind_before), KindName(meta.kind), static_cast<unsigned long long>(part.address),
+				        static_cast<unsigned long long>(part.size), part.word, static_cast<unsigned long long>(bits));
+			}
+		}
+	}
 	// The oldest fill first.
 	for (uint32_t i = 0; past && i < g_fills.size(); i++) {
 		auto& fill = g_fills[(g_fill_next + i) % g_fills.size()];
@@ -1190,6 +1685,10 @@ bool TakeMetaClear(const SurfaceMeta& meta, uint32_t base_layer, uint32_t layer_
 	auto& range = g_meta.find(meta.address)->second;
 	word_known  = range.word_known;
 	word        = range.word;
+	if (SurfLogHits(meta.address, range.size)) [[unlikely]] {
+		PSM_LOG("surf p%llu meta clear TAKEN 0x%llx %s layers %u+%u word %d %08x", Presents(), (unsigned long long)meta.address,
+		        KindName(range.kind), base_layer, layer_count, word_known ? 1 : 0, word);
+	}
 	range.armed &= ~(SliceBits(layer_count) << base_layer);
 	if (range.armed == 0) {
 		g_armed--;
@@ -1451,6 +1950,12 @@ void ResetTargetStateForTests() {
 	g_counters  = {};
 	g_surface_fills.clear();
 	g_target_bytes.clear();
+	g_target_frame.clear();
+	g_fill_rule_logs = 0;
+}
+
+void MetaRulesReload() {
+	RuleWords().Reload();
 }
 
 } // namespace Libs::Graphics::Psm

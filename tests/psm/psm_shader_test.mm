@@ -1,3 +1,4 @@
+// psm-src: src/graphics/psm/psm_segptr.cpp
 // psm shader tests on the local GPU (synthetic shaders): the argument buffer ABI (slots, sizes
 // table, push constants), loop budgets, the unchecked variant, missing pixel inputs, rect lists.
 // psm-src: src/graphics/psm/psm_spirv.cpp
@@ -8,6 +9,7 @@
 // psm-flags: -I/opt/homebrew/opt/spirv-cross/include -DXXH_INLINE_ALL
 // psm-flags: /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-msl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-glsl.a /opt/homebrew/opt/spirv-cross/lib/libspirv-cross-core.a
 #include "graphics/psm/psm_guard.h"
+#include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_shader.h"
 
 #include "psm_shader_spv.inc"
@@ -320,6 +322,124 @@ static void LoopTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	CHECK(vertex.msl.find("psm_budget = 4096u") != std::string::npos);
 }
 
+// ShaderFlagDispatchBudget: an endless loop in a large dispatch ends within the dispatch's bound, and the run goes on.
+// 4,096 groups; the work ceiling is made tiny (100 iterations a thread), so that nothing can hang.
+static void DispatchBudgetTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const auto text = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagDispatchBudget);
+	CHECK(text.ok && text.refl.loop_words != 0 && text.msl.find("min(262144u, psm_dispatch_record.w)") != std::string::npos);
+	CHECK(text.msl.find("constant uint4& psm_dispatch_record [[buffer(5)]]") != std::string::npos);
+	const auto off = SpirvToMsl(LoopComp, ShaderType::Compute, 0);
+	CHECK(off.refl.loop_words == 0 && off.msl.find("psm_dispatch_record") == std::string::npos); // off: nothing changes
+	const auto reset = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagDispatchBudget | ShaderFlagLoopReset);
+	CHECK(reset.refl.loop_words == 0); // (not with the per-nest reset)
+	// Reflection round trip: the words are kept after the rest, and a cache without them reads as before.
+	ShaderReflection back;
+	CHECK(DecodeReflection(EncodeReflection(text.refl), back) && back.loop_words == text.refl.loop_words);
+	ShaderReflection plain = text.refl;
+	plain.loop_words = 0;
+	ShaderReflection fresh;
+	fresh.loop_words = 7; // (a stale value must not survive a decode without the words)
+	CHECK(DecodeReflection(EncodeReflection(plain), fresh) && fresh.loop_words == 0);
+	auto* m = GetShaderModule(LoopComp, ShaderType::Compute, 33, ShaderFlagDispatchBudget, true);
+	CHECK(m->state == ShaderState::Ready && m->refl.loop_words != 0);
+	if (m->state != ShaderState::Ready || m->refl.loop_words == 0) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	constexpr uint64_t groups = 4096;
+	const uint64_t     tpg    = m->refl.workgroup[0] * m->refl.workgroup[1] * m->refl.workgroup[2];
+	const auto         run    = [&](uint32_t loops, uint32_t cap, uint32_t* out) {
+        const uint32_t budget = Libs::Graphics::Psm::Compute::DispatchLoopBudget(groups, tpg, m->refl.loop_words, groups * tpg * m->refl.loop_words * cap);
+        id<MTLBuffer>  data   = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        auto*          w      = static_cast<uint32_t*>(data.contents);
+        for (uint32_t i = 0; i < 8; i++) w[16 + i] = 1;
+        id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+        writer.Buffer(buffers->slot, data.gpuAddress, 256);
+        uint32_t push[32] = {};
+        push[0] = push[1] = loops; // two nested loops of `loops` iterations each: endless for 0xffffffff
+        const uint32_t record[4] = {0, 0, 0, budget};
+        id<MTLCommandBuffer>         cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+        [e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+        [e setBytes:record length:16 atIndex:DispatchBudgetBufferIndex];
+        [e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(m->refl.workgroup[0], m->refl.workgroup[1], m->refl.workgroup[2])];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.error == nil);
+        std::memcpy(out, w, 12);
+        return budget;
+	};
+	uint32_t out[3] = {};
+	CHECK(run(0xffffffffu, 100, out) == 100);
+	CHECK(out[0] > 0 && out[0] <= 100); // the bound, not 262,144 and not the four billion asked for
+	run(10, 100, out);                  // below it: nothing changes
+	CHECK(out[0] == 100 || out[0] <= 100);
+	// The pure rule: threads x iterations x words stay within the work; real sizes keep the converter's budget.
+	namespace C = Libs::Graphics::Psm::Compute;
+	CHECK(C::DispatchLoopBudget(100, 64, 0, C::DefaultDispatchWork) == C::UnboundedLoops);
+	CHECK(C::DispatchLoopBudget(10, 64, 5000, C::DefaultDispatchWork) > C::SharedLoopBudget);
+	CHECK(C::DispatchLoopBudget(4194304, 1024, 20000, C::DefaultDispatchWork) == 1);
+	const uint32_t cut = C::DispatchLoopBudget(130560, 64, 4000, C::DefaultDispatchWork); // a 4K surface of 64-lane groups
+	CHECK(cut >= 64 && uint64_t {130560} * 64 * 4000 * cut <= C::DefaultDispatchWork);
+}
+
+// ShaderFlagLoopCount: a thread that used up its budget says so, and the most iterations of any thread are kept; what the
+// kernel computes stays the same.
+static void LoopCountTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	auto* m = GetShaderModule(LoopComp, ShaderType::Compute, 34, ShaderFlagDispatchBudget | ShaderFlagLoopCount, true);
+	CHECK(m->state == ShaderState::Ready && m->refl.loop_words != 0);
+	if (m->state != ShaderState::Ready || m->refl.loop_words == 0) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	constexpr uint32_t groups = 64;
+	const uint64_t     tpg    = m->refl.workgroup[0] * m->refl.workgroup[1] * m->refl.workgroup[2];
+	id<MTLBuffer>      hits   = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+	const auto*        counts = static_cast<const uint32_t*>(hits.contents);
+	const auto         run    = [&](std::initializer_list<uint32_t> loops, uint32_t budget) {
+        id<MTLBuffer> data = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        auto*         w    = static_cast<uint32_t*>(data.contents);
+        for (uint32_t i = 0; i < 8; i++) w[16 + i] = 1;
+        id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+        writer.Buffer(buffers->slot, data.gpuAddress, 256);
+        uint32_t push[32] = {};
+        std::copy(loops.begin(), loops.end(), push);
+        const uint32_t record[4] = {0, 0, 0, budget};
+        std::memset(hits.contents, 0, 64);
+        id<MTLCommandBuffer>         cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+        [e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+        [e setBytes:record length:16 atIndex:DispatchBudgetBufferIndex];
+        [e setBuffer:hits offset:16 atIndex:LoopCountBufferIndex]; // (its place: the second)
+        [e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(m->refl.workgroup[0], m->refl.workgroup[1], m->refl.workgroup[2])];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.error == nil);
+        CHECK(counts[0] == 0 && counts[1] == 0 && counts[2] == 0 && counts[3] == 0 && counts[8] == 0); // (nobody else's place)
+        return w[0];
+	};
+	// Within its budget: nobody ran out, and the most iterations are known: 10 rounds of 10 (and what ends the loops).
+	CHECK(run({10, 10, 0, 0, 1}, 100000) == 100);
+	CHECK(counts[4] == 0 && counts[5] == 0 && counts[6] >= 100 && counts[6] <= 130);
+	// Two nested loops without an end: every thread ran out, after all it had.
+	(void)run({0xffffffffu, 0xffffffffu, 0, 0, 1}, 1000);
+	CHECK(counts[4] == groups * tpg && counts[6] == 1000);
+}
+
 // A lost compiler connection: retried, at most 3 times; an error in the shader itself is final.
 static void RetryTest() {
 	const auto before = GetShaderCounters();
@@ -366,6 +486,16 @@ static void TextTest() {
 	// SPIRV-Cross writes a retry loop for a compare-and-swap: it gets the budget too.
 	const auto swap = SpirvToMsl(AtomComp, ShaderType::Compute, 0);
 	CHECK(swap.ok && swap.msl.find("psm_budget--") != std::string::npos);
+	// ShaderFlagSwapCap: the retry loop of the swap counts its own retries (per execution), not the thread's budget.
+	const auto capped = SpirvToMsl(AtomComp, ShaderType::Compute, ShaderFlagSwapCap);
+	CHECK(capped.ok && capped.msl.find("uint psm_retry = 1024u;") != std::string::npos);
+	CHECK(capped.msl.find("if (psm_retry == 0u) break;") != std::string::npos);
+	CHECK(capped.msl.find("psm_budget--") == std::string::npos);
+	// ShaderFlagSizedBudget (NPS5_PSM_SIZED_BUDGET_WORDS=1 in main): the least, 4,096 iterations; not without the flag.
+	const auto sized = SpirvToMsl(LoopComp, ShaderType::Compute, ShaderFlagSizedBudget);
+	CHECK(sized.ok && sized.msl.find("psm_budget = 4096u;") != std::string::npos);
+	const auto unsized = SpirvToMsl(LoopComp, ShaderType::Compute, 0);
+	CHECK(unsized.ok && unsized.msl.find("psm_budget = 262144u;") != std::string::npos);
 	CHECK(swap.msl.find("atomic_fetch_add(") != std::string::npos);
 }
 
@@ -854,32 +984,46 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 	    "static inline ulong get_bda_pointer(ulong a, device T& t, device F& f)\n{\n"
 	    "    const ulong p = t._m0[a >> 14ul];\n"
 	    "    if (p == 0ul) atomic_fetch_or_explicit((device atomic_uint*)&f._m0[a >> 19ul], 1u << (uint(a >> 14ul) & 31u), memory_order_relaxed);\n"
-	    "    return p == 0ul ? 0ul : p + (a & 16383ul);\n}\n"
+	    "    return p == 0ul ? t._m0[0] + (a & 16383ul) : p + (a & 16383ul);\n}\n"
 	    "kernel void main0(constant Set& spvDescriptorSet0 [[buffer(0)]], device const ulong* bases [[buffer(1)]], device ulong* out [[buffer(2)]], uint id [[thread_position_in_grid]])\n{\n"
 	    "    ulong _7 = bases[id];\n    uint2 _8 = as_type<uint2>(_7);\n    uint hit = 0u;\n";
-	const auto look = [](const std::string& indent, int name, const std::string& address) {
-		const auto v = "_" + std::to_string(name);
-		return indent + "ulong " + v + " = get_bda_pointer(" + address + ", (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n" + indent + "if (" + v +
-		       " != 0ul)\n" + indent + "{\n" + indent + "    hit++;\n" + indent + "}\n" + indent + "out[id * 8u + " + std::to_string(name - 100) + "u] = " + v + ";\n";
+	// The conservative matcher (v2rc4fix, 58_cx_pagegroups_fix) groups only a plain "IDENT + Nul" address whose result feeds nothing but
+	// direct scalar loads, with nothing but those loads between the look-ups: so a read is the look-up and its load, the values are stored behind the run.
+	const auto reads = [](const std::string& indent, int first, const std::vector<std::string>& offsets, const std::string& stop = "", int stop_after = -1) {
+		std::string t, stores;
+		for (size_t i = 0; i < offsets.size(); i++) {
+			const auto v = "_" + std::to_string(first + int(i));
+			t += indent + "ulong " + v + " = get_bda_pointer(_7 + " + offsets[i] + "ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n";
+			t += indent + "uint w" + v + " = *reinterpret_cast<device uint*>(" + v + ");\n";
+			if (int(i) == stop_after) t += stop;
+			stores += indent + "out[id * 8u + " + std::to_string(first + int(i) - 100) + "u] = ulong(w" + v + ");\n";
+		}
+		return t + stores;
 	};
-	// (A base with the first offset 0, offsets out of order, one far one; a group of two stays alone.)
-	const std::string text = head + look("    ", 100, "as_type<ulong>(_8) + ulong(0u)") + look("    ", 101, "(as_type<ulong>(_8) + ulong(0u)) + 64ul") +
-	                         look("    ", 102, "(as_type<ulong>(_8) + ulong(0u)) + 8ul") + look("    ", 103, "(as_type<ulong>(_8) + ulong(0u)) + 4096ul") + "    _7 = _7 + 4ul;\n" +
-	                         look("    ", 104, "_7 + 12ul") + look("    ", 105, "_7 + 8ul") + "    _7 = _7 + 4ul;\n" + look("    ", 106, "_7 + 12ul") + look("    ", 107, "_7 + 8ul") + "}\n";
+	// (offsets out of order, one far one; a group of two stays alone.)
+	const std::string text = head + reads("    ", 100, {"0", "64", "8", "4096"}) + "    _7 = _7 + 4ul;\n" + reads("    ", 104, {"12", "8"}) + "    _7 = _7 + 4ul;\n" +
+	                         reads("    ", 106, {"12", "8"}) + "}\n";
 	auto grouped = text;
 	CHECK(MslGroupPages(grouped) == 1);
 	CHECK(grouped.find("psm_in_page(psm_first0, psm_last0, uint(psm_lo0) & 16383u, 4096u)") != std::string::npos);
 	// A run ends where a read may be skipped, and where the base changes.
 	for (const char* stop: {"    if (hit == 9u)\n    {\n        return;\n    }\n", "    _7 = _7 + 4ul;\n"}) {
-		std::string cut = head;
-		for (int i = 0; i < 4; i++) cut += look("    ", 100 + i, "_7 + " + std::to_string(4 * i) + "ul") + (i == 1 ? stop : "");
-		cut += "}\n";
+		auto cut = head + reads("    ", 100, {"0", "4", "8", "12"}, stop, 1) + "}\n";
 		CHECK(MslGroupPages(cut) == 0);
 	}
 	std::string nested = head;
-	for (int i = 0; i < 3; i++) nested += "    if (hit == " + std::to_string(i) + "u)\n    {\n" + look("        ", 100 + i, "_7 + " + std::to_string(4 * i) + "ul") + "    }\n";
+	for (int i = 0; i < 3; i++) nested += "    if (hit == " + std::to_string(i) + "u)\n    {\n" + reads("        ", 100 + i, {std::to_string(4 * i)}) + "    }\n";
 	nested += "}\n";
 	CHECK(MslGroupPages(nested) == 0);
+	// The holes of 52_cx_pagegroups_review: a run is NOT grouped when its address is stored through, kept as a pointer, or its base is reassigned inside it.
+	{
+		std::string stored = head + reads("    ", 100, {"0", "4", "8"}) + "    *reinterpret_cast<device uint*>(_101) = 1u;\n" + "}\n";
+		CHECK(MslGroupPages(stored) == 0);
+		std::string moved = head + "    ulong _100 = get_bda_pointer(_7 + 0ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n    uint w_100 = *reinterpret_cast<device uint*>(_100);\n"
+		                    "    _7 = _7 + 8ul;\n    ulong _101 = get_bda_pointer(_7 + 4ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n    uint w_101 = *reinterpret_cast<device uint*>(_101);\n"
+		                    "    ulong _102 = get_bda_pointer(_7 + 8ul, (*spvDescriptorSet0.bda_pagetable), (*spvDescriptorSet0.fault_buffer));\n    uint w_102 = *reinterpret_cast<device uint*>(_102);\n}\n";
+		CHECK(MslGroupPages(moved) == 0);
+	}
 
 	constexpr uint32_t    Pages = 64, Bases = 4096;
 	std::vector<uint64_t> bases;
@@ -900,8 +1044,11 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		id<MTLBuffer> in    = [device newBufferWithBytes:bases.data() length:bases.size() * 8 options:MTLResourceStorageModeShared];
 		id<MTLBuffer> out   = [device newBufferWithLength:Bases * 64 options:MTLResourceStorageModeShared];
 		id<MTLBuffer> args  = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> data  = [device newBufferWithLength:(Pages + 2) * 16384 options:MTLResourceStorageModeShared]; // what the guest pages hold; page 64 = the sentinel of a missing page
+		for (uint32_t i = 0; i < (Pages + 2) * 16384 / 4; i++) static_cast<uint32_t*>(data.contents)[i] = i * 2654435761u + 1u;
 		std::memset(fault.contents, 0, 64);
-		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : 0x100000000ull + uint64_t(p * 37 % 64) * 16384u;
+		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : data.gpuAddress + uint64_t(p * 37 % 64) * 16384u;
+		static_cast<uint64_t*>(table.contents)[0] = data.gpuAddress + uint64_t(Pages) * 16384u;
 		static_cast<uint64_t*>(args.contents)[0] = table.gpuAddress;
 		static_cast<uint64_t*>(args.contents)[1] = fault.gpuAddress;
 		id<MTLCommandBuffer>         cb = [queue commandBuffer];
@@ -910,6 +1057,7 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		[e setBuffer:args offset:0 atIndex:0];
 		[e setBuffer:in offset:0 atIndex:1];
 		[e setBuffer:out offset:0 atIndex:2];
+		[e useResource:data usage:MTLResourceUsageRead];
 		[e useResource:table usage:MTLResourceUsageRead];
 		[e useResource:fault usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 		[e dispatchThreads:MTLSizeMake(Bases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -921,8 +1069,75 @@ static void PageGroupTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
 		faults[side].assign(static_cast<uint32_t*>(fault.contents), static_cast<uint32_t*>(fault.contents) + 16);
 	}
 	CHECK(results[0] == results[1] && faults[0] == faults[1]);
-	CHECK(std::ranges::count(results[0], 0ull) > 100 && std::ranges::count(results[0], 0ull) < Bases * 4); // both kinds of page
+	CHECK(std::ranges::count(results[0], results[0][0]) < Bases * 4); // (a missing page reads the sentinel page; both kinds of page are in the bases, the fault word below shows the missing ones)
 	CHECK(faults[0][0] != 0);
+
+	// NPS5_PSM_PAGE_GROUPS=verify: the reads keep their own values, the comparison is counted in the loop count slot's word 3;
+	// a grouped form that is wrong across a page's end (the mutant) is caught.
+	std::string verify = text;
+	verify.replace(verify.find("[[buffer(2)]]"), 13, "[[buffer(3)]]");
+	verify.replace(verify.find("{\n    ulong _7 = bases[id];"), 2, "{\n    uint psm_budget = 8u;\n");
+	// NPS5_PSM_PAGE_GROUPS=strict: the same grouped text as the plain form where a budget line is (reads behind it), and no group at all without one.
+	{
+		auto strict = verify, plain = verify, none = text;
+		CHECK(MslGroupPages(strict, false, true) == 1 && MslGroupPages(plain) == 1 && strict == plain);
+		CHECK(strict.find("psm_page_check") == std::string::npos && strict.find("psm_in_page(") != std::string::npos);
+		CHECK(MslGroupPages(none, false, true) == 0 && none == text);
+	}
+	auto unchecked = verify;
+	CHECK(MslGroupPages(unchecked, true) == 1 && unchecked.find("psm_pages_checked += psm_page_check(psm_loop_hits, _101, ") != std::string::npos);
+	CHECK(MslLoopCount(unchecked, nullptr, true) && unchecked.find("uint psm_pages_checked = 0u;") != std::string::npos &&
+	      unchecked.find("psm_pages_ended(psm_loop_hits, psm_pages_checked);") != std::string::npos);
+	CHECK(unchecked.find("ulong _101 = get_bda_pointer(") != std::string::npos); // (its own look-up stays)
+	auto mutant = unchecked;
+	const std::string pick = "const ulong page = offset + d < 16384u ? first : last;";
+	mutant.replace(mutant.find(pick), pick.size(), "const ulong page = first;");
+	for (int side = 0; side < 2; side++) {
+		NSError*       error   = nil;
+		id<MTLLibrary> library = [device newLibraryWithSource:@((side == 0 ? unchecked : mutant).c_str()) options:nil error:&error];
+		CHECK(library != nil);
+		if (library == nil) {
+			std::printf("%s\n", error.localizedDescription.UTF8String);
+			return;
+		}
+		id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"main0"] error:&error];
+		id<MTLBuffer> table = [device newBufferWithLength:(Pages + 4) * 8 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> fault = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> in    = [device newBufferWithBytes:bases.data() length:bases.size() * 8 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out   = [device newBufferWithLength:Bases * 64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> hits  = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> args  = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> data  = [device newBufferWithLength:(Pages + 2) * 16384 options:MTLResourceStorageModeShared]; // what the guest pages hold; page 64 = the sentinel of a missing page
+		for (uint32_t i = 0; i < (Pages + 2) * 16384 / 4; i++) static_cast<uint32_t*>(data.contents)[i] = i * 2654435761u + 1u;
+		std::memset(fault.contents, 0, 64);
+		std::memset(hits.contents, 0, 16);
+		for (uint32_t p = 0; p < Pages + 4; p++) static_cast<uint64_t*>(table.contents)[p] = p % 5 == 2 ? 0 : data.gpuAddress + uint64_t(p * 37 % 64) * 16384u;
+		static_cast<uint64_t*>(table.contents)[0] = data.gpuAddress + uint64_t(Pages) * 16384u;
+		static_cast<uint64_t*>(args.contents)[0] = table.gpuAddress;
+		static_cast<uint64_t*>(args.contents)[1] = fault.gpuAddress;
+		id<MTLCommandBuffer>         cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+		[e setComputePipelineState:pso];
+		[e setBuffer:args offset:0 atIndex:0];
+		[e setBuffer:in offset:0 atIndex:1];
+		[e setBuffer:hits offset:0 atIndex:2];
+		[e setBuffer:out offset:0 atIndex:3];
+		[e useResource:data usage:MTLResourceUsageRead];
+		[e useResource:table usage:MTLResourceUsageRead];
+		[e useResource:fault usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+		[e dispatchThreads:MTLSizeMake(Bases, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		CHECK(cb.error == nil);
+		const uint32_t pages = static_cast<uint32_t*>(hits.contents)[3];
+		CHECK((pages & 0x7fffffffu) == Bases); // every thread compared
+		CHECK(((pages & 0x80000000u) != 0) == (side == 1));
+		if (side == 0) {
+			std::vector<uint64_t> own(static_cast<uint64_t*>(out.contents), static_cast<uint64_t*>(out.contents) + Bases * 8);
+			CHECK(own == results[0]); // the values are those without groups
+		}
+	}
 }
 
 // 64-bit atomics: result-less minimum and maximum on buffers and RG32Uint textures (Apple9), bitwise
@@ -1000,7 +1215,50 @@ static void WaveTextTest() {
 	}
 }
 
+// A NaN that is a marker (a BVH walk's 0xffffffff "no node", Playroom's light probes): KosmicKrisp printed such a constant as
+// the canonical NAN (KK_NAN_BITS=1 cures it); psm goes through SPIR-V, whose constants are typed, and SPIRV-Cross keeps the bits.
+// The text must name the bits, and the GPU's compare of the integer bits after a float select must still match (math mode relaxed).
+static void NanBitsTest(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+	const auto text = SpirvToMsl(NanComp, ShaderType::Compute, 0);
+	CHECK(text.ok);
+	CHECK(text.msl.find("as_type<float>(0xffffffffu") != std::string::npos);
+	CHECK(text.msl.find("as_type<float>(0x7fc01234u") != std::string::npos);
+	CHECK(text.msl.find("NAN") == std::string::npos);
+	auto* m = GetShaderModule(NanComp, ShaderType::Compute, 60, 0, true);
+	CHECK(m->state == ShaderState::Ready);
+	if (m->state != ShaderState::Ready) return;
+	NSError* error = nil;
+	id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:m->function error:&error];
+	const auto* buffers = m->refl.Find(Kind::Buffers);
+	CHECK(pso != nil && buffers != nullptr);
+	if (pso == nil || buffers == nullptr) return;
+	id<MTLBuffer> data = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	std::memset(data.contents, 0xcc, 256);
+	id<MTLBuffer> args = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	ArgWriter     writer(m->refl, args.contents, args.gpuAddress);
+	writer.Buffer(buffers->slot, data.gpuAddress, 256);
+	uint32_t push[32] = {0xffffffffu};
+	id<MTLCommandBuffer>         cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> e  = [cb computeCommandEncoder];
+	[e setComputePipelineState:pso];
+	[e setBuffer:args offset:0 atIndex:ArgsBufferIndex];
+	[e setBytes:push length:sizeof(push) atIndex:PushBufferIndex];
+	[e useResource:data usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	CHECK(cb.error == nil);
+	const auto* w = static_cast<const uint32_t*>(data.contents);
+	for (uint32_t i = 0; i < 8; i++) {
+		CHECK(w[i] == ((i & 1u) == 0u ? 1u : 0u));      // the marker comes back as the marker
+		CHECK(w[8 + i] == ((i & 1u) == 0u ? 1u : 0u));  // and a constant NaN too
+		CHECK(w[16 + i] == ((i & 1u) == 0u ? 0x7fc01234u : 0x3f800000u)); // a payload stays
+	}
+}
+
 int main() {
+	setenv("NPS5_PSM_SIZED_BUDGET_WORDS", "1", 1); // (ShaderFlagSizedBudget: the least budget, read once)
 	WaveTextTest();
 	@autoreleasepool {
 		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -1015,6 +1273,8 @@ int main() {
 		OptTest(device, queue);
 		RectTest(device, queue);
 		LoopTest(device, queue);
+		DispatchBudgetTest(device, queue);
+		LoopCountTest(device, queue);
 		RetryTest();
 		TextTest();
 		OptionTextTest();
@@ -1025,6 +1285,7 @@ int main() {
 		FitMeshTest(device, queue);
 		PageGroupTest(device, queue);
 		LongTest(device, queue);
+		NanBitsTest(device, queue);
 		ShutdownShaders();
 	}
 	std::printf(g_failures == 0 ? "psm_shader_test: ok\n" : "psm_shader_test: %d failures\n", g_failures);

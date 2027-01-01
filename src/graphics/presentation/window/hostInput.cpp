@@ -10,6 +10,9 @@
 #include "graphics/host_gpu/renderer/sceneSkip.h"
 #include "graphics/presentation/window/hostInputPulse.h"
 #include "graphics/presentation/window/mouseTouch.h"
+#include "graphics/presentation/window/padThread.h"
+#include "keel/host.h"
+#include "keel/host/keyboard.h"
 #include "libs/controller.h"
 
 #include <SDL3/SDL.h>
@@ -24,6 +27,8 @@
 #include <unordered_map>
 
 namespace Libs::Graphics {
+
+PadThread g_pad_thread;
 
 namespace {
 
@@ -589,11 +594,48 @@ void DefaultKeyboardInput(int key_code, bool down) {
 	}
 }
 
+// KEEL_HOST=1: the default keyboard through keel/host/keyboard.h (tests/keel/KeelKeyboardTests.cpp); the same calls as above.
+namespace KeelKb = Keel::Host::Keyboard;
+static_assert(KeelKb::kBtnL3 == Controller::PAD_BUTTON_L3 && KeelKb::kBtnR3 == Controller::PAD_BUTTON_R3 &&
+              KeelKb::kBtnOptions == Controller::PAD_BUTTON_OPTIONS && KeelKb::kBtnUp == Controller::PAD_BUTTON_UP &&
+              KeelKb::kBtnRight == Controller::PAD_BUTTON_RIGHT && KeelKb::kBtnDown == Controller::PAD_BUTTON_DOWN &&
+              KeelKb::kBtnLeft == Controller::PAD_BUTTON_LEFT && KeelKb::kBtnL2 == Controller::PAD_BUTTON_L2 &&
+              KeelKb::kBtnR2 == Controller::PAD_BUTTON_R2 && KeelKb::kBtnL1 == Controller::PAD_BUTTON_L1 &&
+              KeelKb::kBtnR1 == Controller::PAD_BUTTON_R1 && KeelKb::kBtnTriangle == Controller::PAD_BUTTON_TRIANGLE &&
+              KeelKb::kBtnCircle == Controller::PAD_BUTTON_CIRCLE && KeelKb::kBtnCross == Controller::PAD_BUTTON_CROSS &&
+              KeelKb::kBtnSquare == Controller::PAD_BUTTON_SQUARE);
+static_assert(static_cast<int>(KeelKb::LeftX) == static_cast<int>(Controller::Axis::LeftX) &&
+              static_cast<int>(KeelKb::LeftY) == static_cast<int>(Controller::Axis::LeftY) &&
+              static_cast<int>(KeelKb::RightX) == static_cast<int>(Controller::Axis::RightX) &&
+              static_cast<int>(KeelKb::RightY) == static_cast<int>(Controller::Axis::RightY));
+
+void KeelDefaultKeyboardInput(int key_code, bool down) {
+	static KeelKb::StickKeys sticks;
+	const auto               a = KeelKb::Resolve(static_cast<uint32_t>(key_code));
+	switch (a.kind) {
+		case KeelKb::Kind::Button: SetButton(a.button, down); break;
+		case KeelKb::Kind::Stick:
+			Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, static_cast<Controller::Axis>(a.axis),
+			                    sticks.Set(a.axis, a.positive, down));
+			break;
+		case KeelKb::Kind::Setting: CycleSettingOnPress(static_cast<Controller::Setting>(a.setting), down); break;
+		case KeelKb::Kind::TouchPad: SetTouchPad(a.touch_x, down); break;
+		case KeelKb::Kind::TouchPadMode:
+			if (down) {
+				HostInputToggleTouchPadMode();
+			}
+			break;
+		case KeelKb::Kind::None: break;
+	}
+}
+
 void ApplyHostKey(int key_code, bool down) {
 	Common::HostInputTrace("apply-key", key_code, down);
 	const auto& map = GetInputMap();
 	if (map.Custom()) {
 		SetControl(map.FindKey(key_code), down);
+	} else if (Keel::Host::Selected() == Keel::Host::Impl::Keel) {
+		KeelDefaultKeyboardInput(key_code, down);
 	} else {
 		DefaultKeyboardInput(key_code, down);
 	}
@@ -661,7 +703,16 @@ bool IsCursorActivity(const SDL_Event& event) {
 	return which != SDL_TOUCH_MOUSEID && which != SDL_PEN_MOUSEID;
 }
 
+// Protect borrowed handles on the window thread against a concurrent hot-unplug.
+// Take no Controller locks while holding the joystick lock.
+struct GamepadRead {
+	const bool lock = SDL_IsMainThread() && g_pad_thread.Running();
+	GamepadRead() { if (lock) SDL_LockJoysticks(); }
+	~GamepadRead() { if (lock) SDL_UnlockJoysticks(); }
+};
+
 std::array<int, 2> GamepadLeftStick(int id) {
+	GamepadRead guard;
 	auto* pad = SDL_GetGamepadFromID(id);
 	if (pad == nullptr) {
 		return {128, 128};
@@ -752,6 +803,10 @@ int PollGamepadTouchPad(uint64_t now_ms) {
 }
 
 } // namespace
+
+void HostInputPollGamepad() {
+	(void)PollGamepadTouchPad(SDL_GetTicks());
+}
 
 void HostInputPadButton(int id, int button, bool down) {
 	const auto  source = InputMap::SourceFromButton(button);
@@ -846,6 +901,7 @@ bool ActivePadHasTouchPad() {
 	if (id <= 0) {
 		return false;
 	}
+	GamepadRead guard;
 	SDL_Gamepad* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
 	return pad != nullptr && SDL_GetNumGamepadTouchpads(pad) > 0;
 }
@@ -986,13 +1042,30 @@ void HostInputToggleTouchPadMode() {
 	HostInputSetTouchPadMode(enabled);
 }
 
+// Cursor and mouse APIs belong to the window thread. Re-read the current mode
+// there so queued toggles and disconnects cannot restore a stale cursor.
+static void SDLCALL SyncGamepadCursor(void*) {
+	if (!g_mouse_window) return;
+	bool enabled;
+	{
+		std::scoped_lock lock(g_touchpad_mutex);
+		enabled = g_gamepad_touchpad.enabled;
+	}
+	if (enabled) {
+		HostInputSetTouchPadMode(false);
+		SDL_HideCursor();
+	} else if (!TouchPadModeActive() && !Config::HideCursorEnabled()) {
+		SDL_ShowCursor();
+	}
+}
+
 void HostInputToggleGamepadTouchPad(int id) {
 	bool mouse_mode = false;
 	{
 		std::scoped_lock lock(g_touchpad_mutex);
 		mouse_mode = g_mouse_touchpad.enabled;
 	}
-	if (mouse_mode) {
+	if (mouse_mode && SDL_IsMainThread()) {
 		HostInputSetTouchPadMode(false);
 	}
 
@@ -1024,7 +1097,10 @@ void HostInputToggleGamepadTouchPad(int id) {
 	}
 	Controller::SetAxis(id, Controller::Axis::LeftX, enabled ? 128 : stick[0]);
 	Controller::SetAxis(id, Controller::Axis::LeftY, enabled ? 128 : stick[1]);
-	if (enabled) {
+	if (!SDL_IsMainThread()) {
+		if (!enabled) Controller::SetTouchPad(id, 1, false, x, y);
+		SDL_RunOnMainThread(SyncGamepadCursor, nullptr, false);
+	} else if (enabled) {
 		if (!SDL_HideCursor()) {
 			LOGF("Failed to hide mouse cursor for gamepad touchpad mode: %s\n", SDL_GetError());
 		}
@@ -1088,7 +1164,9 @@ void HostInputDisconnectGamepadTouchPad(int id) {
 	const auto stick = GamepadLeftStick(id);
 	Controller::SetAxis(id, Controller::Axis::LeftX, stick[0]);
 	Controller::SetAxis(id, Controller::Axis::LeftY, stick[1]);
-	if (!TouchPadModeActive() && !Config::HideCursorEnabled() && !SDL_ShowCursor()) {
+	if (!SDL_IsMainThread()) {
+		SDL_RunOnMainThread(SyncGamepadCursor, nullptr, false);
+	} else if (!TouchPadModeActive() && !Config::HideCursorEnabled() && !SDL_ShowCursor()) {
 		LOGF("Failed to restore mouse cursor after gamepad disconnect: %s\n", SDL_GetError());
 	}
 }
@@ -1143,14 +1221,16 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		    now_ms < g_cursor_hide_at ? static_cast<int>(g_cursor_hide_at - now_ms) : 0;
 		timeout = timeout < 0 ? cursor_timeout : std::min(timeout, cursor_timeout);
 	}
-	if (const int touch_timeout = PollGamepadTouchPad(SDL_GetTicks()); touch_timeout >= 0) {
-		timeout = timeout < 0 ? touch_timeout : std::min(timeout, touch_timeout);
+	if (!g_pad_thread.Running()) {
+		if (const int touch_timeout = PollGamepadTouchPad(SDL_GetTicks()); touch_timeout >= 0) {
+			timeout = timeout < 0 ? touch_timeout : std::min(timeout, touch_timeout);
+		}
 	}
 	if (const int swipe_timeout = PollTouchPadSwipe(SDL_GetTicks()); swipe_timeout >= 0) {
 		timeout = timeout < 0 ? swipe_timeout : std::min(timeout, swipe_timeout);
 	}
 	timeout              = timeout < 0 ? max_wait_ms : std::min(timeout, max_wait_ms);
-	const bool has_event = SDL_WaitEventTimeout(event, timeout);
+	const bool has_event = g_pad_thread.WaitEvent(event, timeout);
 	if (!has_event && timeout < 0) {
 		EXIT("%s\n", SDL_GetError());
 	}

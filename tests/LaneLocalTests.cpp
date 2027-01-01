@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -112,6 +113,22 @@ const Case Cases[] = {
 int main(int argc, char** argv) {
 	if (argc < 2) {
 		int failed = 0;
+		// A word that is no instruction family (wolvnight: 0xfcbc26bf): with KYTY_SKIP_UNDECODABLE=1 the program is
+		// marked undecodable and decoding goes on (without it the decoder ends the session, as before).
+		{
+			setenv("KYTY_SKIP_UNDECODABLE", "1", 1);
+			const std::vector<uint32_t> bad = {0xfcbc26bfu, 0xbf810000u};
+			Decoder::Program            p;
+			uint32_t                    pc = 0, word = 0;
+			Decoder::DecodeProgram(bad, p);
+			const bool ok = p.instructions.size() == 2 && p.instructions[0].opcode == Decoder::Opcode::UNSUPPORTED &&
+			                p.instructions[0].word_count == 1 && p.instructions[1].opcode == Decoder::Opcode::S_ENDPGM &&
+			                Decoder::TakeUndecodable(pc, word) && pc == 0 && word == 0xfcbc26bfu;
+			if (!ok) {
+				std::printf("FAIL unknown_family_skipped\n");
+				++failed;
+			}
+		}
 		for (const auto& test: Cases) {
 			const auto verdict = Classify(test.code);
 			const bool pass    = *test.refusal == '\0' ? verdict == "yes" : verdict.find(test.refusal) != std::string::npos;

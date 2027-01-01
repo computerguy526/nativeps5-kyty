@@ -48,6 +48,24 @@ struct MeshDraw {
 [[nodiscard]] bool     MeshDrawFits(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances);
 void                   MeshPush(const MeshDraw& draw, uint32_t* push, bool split_groups);
 
+// NPS5_PSM_MESH_SPLIT=1 (default off): a direct mesh draw over MeshDrawFits' bounds (more than 65,535 groups, groups x
+// instances over 65,536 or primitives x instances over 2^20) is drawn as parts that each fit, instead of being left
+// out. A part is whole primitives (strips: an even number, so the winding stays) and a range of instances; each part
+// is pushed as a draw of its own (as the primitive-restart segments are), so a shader's primitive and group ids start
+// again at each part: hence opt-in. Fans cannot be cut (every triangle shares the first vertex). A draw of more than
+// MaxSplitParts parts stays left out (a garbage count must not become a long GPU job).
+struct MeshPart {
+	uint32_t first_primitive = 0, primitives = 0;
+	uint32_t first_instance = 0, instances = 0; // relative to the draw's
+};
+inline constexpr uint32_t MaxSplitParts = 64;
+enum class MeshSplit : uint8_t { Fits, Split, Fan, TooMany, Empty };
+// The parts of a draw of `count` vertices/indices and `instances` (out is cleared; filled only for Split).
+[[nodiscard]] MeshSplit SplitMeshDraw(const ShaderMeshInputInfo& mesh, uint32_t count, uint32_t instances,
+                                      std::vector<MeshPart>& out);
+// The draw of one part.
+[[nodiscard]] MeshDraw MeshPartDraw(const ShaderMeshInputInfo& mesh, const MeshDraw& draw, const MeshPart& part);
+
 // Primitive restart (KYTY_MESH_RESTART=1). A mesh shader fetches its own indices and knows no
 // marker, so every run of a strip or fan between two of them is drawn by itself.
 struct MeshSegment {
@@ -72,6 +90,10 @@ struct MeshIndirectInputs {
 	uint32_t primitive_size    = 3;
 	uint32_t primitive_step    = 3;
 	uint32_t primitives_per_group = 1;
+	// Mode 4 (meshdesign 12-13): an indexed record whose first index + count is not inside the index buffer, or one
+	// without a known index buffer size, draws nothing (the mesh shader reads its indices at base + first x size).
+	// 0: as before (mode 3, byte for byte).
+	uint32_t clamp_first = 0;
 };
 static constexpr uint32_t MeshIndirectPushOffset = 16;  // bytes: the 128-byte push block
 static constexpr uint32_t MeshIndirectBytes      = 144; // {groups, instances, 1, 0}, push block
@@ -84,10 +106,35 @@ struct ClampInputs {
 	uint32_t stride = 20, indexed = 0;   // bytes from one record to the next; five dwords, else four
 	uint32_t max_vertices = 1u << 24u, max_instances = 1u << 16u;
 	uint64_t max_total = uint64_t {1} << 26u; // vertices x instances
+	uint32_t watch = 0;                  // 1 (NPS5_PSM_CLAMP_DRAWS=2): records are counted and stay as they are
+	uint32_t reserved = 0;
 };
+static_assert(sizeof(ClampInputs) == 32);
 inline constexpr uint32_t ClampedStride = 32; // of the bounded records
 inline constexpr uint32_t ClampedMost   = 4096;
-void ClampRecord(const ClampInputs& in, const uint32_t record[5], uint32_t out[5]);
+// An indexed record must stay inside its draw's index buffer: Metal reads the indices at first index + n itself, and
+// a record the game's kernel has not written yet (the command processor runs ahead of the GPU with NPS5_PSM_LABELS=auto)
+// or one of memory the game took back reads past the end of the buffer under it: a GPU address fault, which ends the
+// process. `elements`: the indices the draw's index buffer holds (ClampUnknownElements: not known, not checked).
+inline constexpr uint32_t ClampUnknownElements = UINT32_MAX;
+enum class ClampVerdict : uint8_t { Fits, Large, Outside };
+// What the kernel decides of one record (record: vertices, instances, first index or vertex, ...). A record that draws
+// nothing (no vertices or no instances) fits.
+[[nodiscard]] constexpr ClampVerdict ClampCheck(const ClampInputs& in, const uint32_t record[5],
+                                                uint32_t elements = ClampUnknownElements) {
+	if (record[0] > in.max_vertices || record[1] > in.max_instances || uint64_t {record[0]} * record[1] > in.max_total) {
+		return ClampVerdict::Large;
+	}
+	if (in.indexed != 0 && elements != ClampUnknownElements && record[0] != 0 && record[1] != 0 &&
+	    (record[2] > elements || record[0] > elements - record[2])) {
+		return ClampVerdict::Outside;
+	}
+	return ClampVerdict::Fits;
+}
+void ClampRecord(const ClampInputs& in, const uint32_t record[5], uint32_t out[5], uint32_t elements = ClampUnknownElements);
+// The kernel's counters (the `left_out` buffer): dwords. First*: the first record that was outside its index buffer.
+inline constexpr uint32_t ClampLeftLarge = 0, ClampLeftOutside = 1, ClampLeftFirst = 2 /* 5 dwords */, ClampLeftFirstElements = 7,
+                          ClampLeftDwords = 8;
 // The bounded records of the open render pass: those of a run of records are made with the first one asked for (it ends
 // the pass before), as many as may be there. In a pass nothing writes them.
 struct ClampedRun {
@@ -113,10 +160,15 @@ struct ClampedRun {
 #ifdef __OBJC__
 extern NSString* const ClampRecordsKernel; // MSL; function psm_clamp_records
 // Records the kernel on the compute encoder (ends the open pass): `count` records into `out`, ClampedStride apart.
-// `left_out` (a buffer of one dword) counts those that were too large. False: nothing recorded.
+// `left_out` (ClampLeftDwords dwords) counts those that were too large or outside their index buffer. `elements`: one
+// dword a record, the indices of its draw's index buffer (ClampUnknownElements: not checked); the kernel reads them when
+// it runs, so a draw that asks for a record later may still write its dword until the command buffer is committed.
+// False: nothing recorded.
 bool EncodeClampRecords(id<MTLBuffer> records, uint64_t offset, const ClampInputs& in, uint32_t count, id<MTLBuffer> out,
-                        uint64_t out_offset, id<MTLBuffer> left_out);
+                        uint64_t out_offset, id<MTLBuffer> left_out, id<MTLBuffer> elements, uint64_t elements_offset);
 extern NSString* const MeshIndirectKernel; // MSL; function psm_mesh_indirect
+// meshnow K5: builds psm_mesh_indirect and psm_clamp_records now (at start), so no draw waits for their compile.
+void PrebuildMeshKernels();
 // Records the kernel on the compute encoder (ends the open pass). `out`: MeshIndirectBytes of upload
 // memory, the push block already in it. False: nothing recorded.
 bool EncodeMeshIndirect(id<MTLBuffer> record, uint64_t record_offset, const MeshIndirectInputs& in,

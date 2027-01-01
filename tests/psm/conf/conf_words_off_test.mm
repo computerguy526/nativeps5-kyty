@@ -12,6 +12,8 @@ static const bool g_env = [] {
 	unsetenv("KYTY_BACK_ADDRESS_BASES");
 	unsetenv("KYTY_BACK_ADDRESS_BASES_GFX");
 	unsetenv("KYTY_DMA_PREFAULT_EXTENT_KB");
+	unsetenv("KYTY_DMA_PREFAULT_BASES_KB");
+	unsetenv("KYTY_BDA_FAULT_NEIGHBOURS_KB");
 	unsetenv("KYTY_GDS_EOP_MODE");
 	unsetenv("NPS5_PSM_BDA_EAGER");
 	unsetenv("KYTY_MESH_RESTART");

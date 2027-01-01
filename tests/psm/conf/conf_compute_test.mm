@@ -242,9 +242,12 @@ PSM_TEST(cp_waits_for_gpu_value) {
 	PSM_EQ(WrongWords(dst, 64, 50), 0);
 }
 
-// SET_SH_REG_INDIRECT: register values a compute shader wrote.
+// SET_SH_REG_INDIRECT: register values a compute shader wrote. Not with KYTY_CP_SEQ=1 (the titles' words), where the
+// packets are read ahead: that a shader writes a page is known from its second time on (conf_cpseq_test.mm), in both
+// renderers, and this is the first.
 PSM_TEST(cp_reads_gpu_registers) {
 	CONF_START();
+	if (const char* ahead = std::getenv("KYTY_CP_SEQ"); ahead != nullptr && *ahead == '1') { PsmTest::Skipped() = true; return; }
 	const uint64_t dst = Alloc(1024), other = Alloc(1024);
 	const auto     v   = W(BufferSharp(dst, 4, 64, F32_UINT));
 	// Pairs: COMPUTE_USER_DATA_0..3 = the V# of dst, _4 = 4000.

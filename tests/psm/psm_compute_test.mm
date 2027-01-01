@@ -1,3 +1,6 @@
+// psm-src: tests/psm/psm_dispcap_stub.mm
+// psm-src: src/graphics/psm/psm_segptr.cpp
+// psm-src: tests/psm/psm_ptrcap_stub.cpp
 // psm_compute + psm_bind: a dispatch from guest registers to Metal on a real device: buffers,
 // null V#s, flattened SRT, push data, GDS, the sizes table, direct, indirect and
 // GPU-written indirect arguments, refused sizes. The shader is hand-written MSL in the psm binding
@@ -8,15 +11,18 @@
 // psm-src: src/graphics/psm/psm_compute.mm
 // psm-src: src/graphics/psm/psm_cache.cpp
 // psm-src: src/graphics/psm/psm_cache_run.cpp
+// psm-src: src/common/flightRec.cpp
 // psm-flags: -DXXH_INLINE_ALL
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bind.h"
 #include "graphics/psm/psm_compute.h"
+#include "graphics/psm/psm_counts.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_guard.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_merge.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_program.h"
 #include "graphics/psm/psm_sync.h"
@@ -112,9 +118,12 @@ const Program* GetProgram(const ShaderParams&, ShaderComputeInputInfo& input, St
 	return g_program;
 }
 ShaderModule* GetShaderModule(std::span<const uint32_t>, ShaderType, uint64_t, uint32_t, bool wait, uint32_t, uint64_t,
-                              uint64_t) {
+                              uint64_t, bool) {
 	if (wait) usleep(g_build_ms.load() * 1000u); // (on a building thread)
 	return g_module;
+}
+uint32_t SizedComputeBudget(uint32_t) {
+	return 262144;
 }
 uint32_t RayNodeLimit() {
 	return 0;
@@ -124,7 +133,17 @@ ViewUse ViewUseOf(const IR::ImageResource&) {
 }
 // A 1x1 texture whose red is the T#'s first word (0: null).
 uint64_t TextureStamp() noexcept { return 0; }
+uint64_t TexturePlanGlobal() noexcept { return 0; }
+uint64_t TexturePlanSurfaceGen(const void*) noexcept { return 0; }
+uint64_t TexturePlanAddressGen(uint64_t) noexcept { return 0; }
+uint64_t TexturePlanTouch(void*) { return 0; }
+uint64_t TextureAddressOf(const uint32_t*) noexcept { return 0; }
+TexturePlanCounts GetTexturePlanCounts() noexcept { return {}; }
 void TouchTexture(void*) {}
+void LogSurface(const char*, void*) {}
+TextureMetaFacts TextureMetaOf(const uint32_t*, const ViewUse&) {
+	return {};
+}
 TextureRef GetTexture(const uint32_t* words, const ViewUse&) {
 	static NSMutableDictionary* made = [NSMutableDictionary new];
 	id<MTLTexture>              texture = made[@(words[0])];
@@ -149,6 +168,9 @@ TextureRef GetTexture(const uint32_t* words, const ViewUse&) {
 id<MTLSamplerState> GetSampler(const uint32_t*, bool) {
 	return nil;
 }
+MTLSamplerDescriptor* SamplerDescriptor(const uint32_t*, bool) {
+	return [MTLSamplerDescriptor new];
+}
 MTLResourceID GetSamplerId(const uint32_t*, bool) {
 	return {};
 }
@@ -168,8 +190,14 @@ ErrorVerdict OnError(id<MTLCommandBuffer>, const char*) { return ErrorVerdict::N
 bool         Injected(id<MTLCommandBuffer>) noexcept { return false; }
 } // namespace Guard
 namespace Records {
-void AfterDispatch() {}
+void BeginDispatch() noexcept {}
+void NoteBuffer(uint32_t, uint64_t, uint64_t) {}
+void AfterDispatch(uint64_t) {}
 } // namespace Records
+namespace Counts {
+bool Active() noexcept { return false; }
+uint32_t BeforeDispatch(uint64_t, std::span<const uint32_t>, const uint32_t*) { return UINT32_MAX; }
+} // namespace Counts
 namespace Fills {
 bool DispatchActive() { return false; }
 bool PrefillActive() { return false; }
@@ -184,6 +212,10 @@ void NoteMetadataWrite(uint64_t, uint64_t, bool, uint32_t) {
 	g_metadata++;
 }
 void NoteMemoryWritten(uint64_t, uint64_t) {}
+uint32_t NoteProvenFill(uint64_t, uint64_t, uint32_t) { return 0; }
+uint32_t NoteMetadataCopy(uint64_t, uint64_t, uint64_t, uint32_t) { return 0; }
+uint64_t MemoryNoteEpoch() { return 1; }
+uint64_t MemoryNoteChanges() { return 0; }
 void NoteSmallFill(uint64_t, uint64_t, uint32_t) {}
 bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 	return false;
@@ -191,11 +223,17 @@ bool ConsumeSurfaceFill(uint64_t, uint64_t, uint32_t) {
 bool IsMetadataRange(uint64_t, uint64_t) {
 	return false;
 }
+bool HtileExpandOn() {
+	return false;
+}
+uint32_t ExpandHtileBeforeUse(uint64_t, uint64_t) {
+	return 0;
+}
 
 void Unsupported(const char* what) {
 	std::fprintf(stderr, "unsupported: %s\n", what);
 }
-void FatalGpu(const char* why) {
+void FatalGpu(const char* why, int) {
 	std::fprintf(stderr, "FAIL fatal: %s\n", why);
 	std::_Exit(3);
 }
@@ -218,18 +256,23 @@ bool DumpBusy() {
 	return false;
 }
 void DumpKernelImage(id<MTLTexture>, uint64_t) {}
+bool DumpArmed() { return false; }
+void DumpReadImage(id<MTLTexture>, uint64_t, uint32_t) {}
 id<MTLCommandBuffer> CommandBuffer() {
 	if (g_cb == nil) g_cb = [PsmTest::Queue() commandBuffer];
 	return g_cb;
 }
+id<MTLComputeCommandEncoder> OpenComputeEncoder() noexcept { return g_compute; }
 void EndEncoders() {
 	if (g_compute != nil) {
+		Merge::FlushRun("encoder end");
 		Sync::OnComputeEncoderEnd(g_compute);
 		[g_compute endEncoding];
 		g_compute = nil;
 	}
 }
 id<MTLComputeCommandEncoder> ComputeEncoder() {
+	Merge::OnComputeEncoderAsked();
 	if (g_compute == nil) {
 		g_compute = [CommandBuffer() computeCommandEncoder];
 		Sync::OnComputeEncoderBegin(g_compute);
@@ -254,15 +297,22 @@ void AddResident(id<MTLAllocation> a, ResidencyClass) {
 	[g_residency commit];
 }
 void RemoveResident(id<MTLAllocation>) {}
+// psm_bindless_publish (resident-first): AddResident above commits at once, so the set is never dirty.
+bool ResidencyDirty() noexcept {
+	return false;
+}
+void CommitNewResidents() {}
 bool IsMapped(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && size <= Bytes && address - Base <= Bytes - size;
 }
 uint64_t MappedSpan(uint64_t address, uint64_t size) noexcept {
 	return address >= Base && address < Base + Bytes ? std::min(size, Base + Bytes - address) : 0;
 }
+void LogGuestWrite(const char*, uint64_t, uint64_t) {}
 bool NoteCpuWrite(uint64_t, uint64_t) noexcept {
 	return false;
 }
+void NoteWriterForLog(uint64_t) noexcept {}
 bool Read(uint64_t address, void* out, uint64_t size) {
 	if (!IsMapped(address, size)) return false;
 	std::memcpy(out, static_cast<uint8_t*>(g_memory.contents) + (address - Base), size);
@@ -285,6 +335,16 @@ id<MTLBuffer> BdaPageTable() {
 }
 id<MTLBuffer> BdaFaultBuffer() {
 	return g_null;
+}
+uint64_t MapGeneration() noexcept {
+	return 1;
+}
+uint64_t FlipCount() noexcept {
+	return 0;
+}
+Heaps::Walker& HeapWalker() noexcept {
+	static Heaps::Walker walker;
+	return walker;
 }
 uint32_t BackPointer(uint64_t, uint64_t) {
 	return 0;
@@ -315,6 +375,11 @@ uint64_t GpuWriteTick(uint64_t address, uint64_t size) noexcept {
 bool IsGpuWritten(uint64_t address, uint64_t size) noexcept {
 	return GpuWriteTick(address, size) != 0;
 }
+int  WriteNoteOnce() noexcept { return 0; }
+bool ResolveLaps() noexcept { return false; }
+uint64_t BeginWriteNote() noexcept { return 1; }
+bool VersionsReadSince(uint64_t, uint64_t, uint64_t) noexcept { return true; }
+void CountResolve(ResolveCount, uint64_t) noexcept {}
 } // namespace Memory
 } // namespace Psm
 } // namespace Libs::Graphics
@@ -603,6 +668,36 @@ PSM_TEST(absurd_dispatches_do_not_run) {
 	Sync::WaitIdle();
 	PSM_EQ(Runs(), 0u);
 	PSM_EQ(Sync::GetStats().cb_errors, uint64_t {0});
+	PSM_EQ(Compute::GetStats().gpu_refused - before.gpu_refused, uint64_t {1}); // and it is counted (totals line)
+	// Just over KosmicKrisp's 4,194,304 groups in one axis, and over it in all three together: nothing either.
+	const uint32_t over[2][3] = {{4194305u, 1, 1}, {2048, 2049, 1}};
+	for (const auto& o: over) {
+		(void)CommandBuffer();
+		Sync::NoteGpuRead(Base + at, 12);
+		for (int i = 0; i < 3; i++) Sync::FillBuffer(Base + at + static_cast<uint64_t>(i) * 4u, 4, o[i], false);
+		Compute::Dispatch(g_context, g_shaders, args);
+		Sync::WaitIdle();
+		PSM_EQ(Runs(), 0u);
+	}
+	PSM_EQ(Compute::GetStats().gpu_refused - before.gpu_refused, uint64_t {3});
+}
+
+// The ceiling: no looser than KosmicKrisp's clamp of 4,194,304 groups, whatever the group size; the old limits
+// (2^23 an axis, 2^28 threads) allowed twice as many groups of 8 threads, and groups of 1.
+PSM_TEST(dispatch_ceiling_is_kosmickrisps) {
+	const auto ok = [](uint32_t x, uint32_t y, uint32_t z, uint64_t tpg) {
+		const uint32_t g[3] = {x, y, z};
+		return Compute::DispatchPlausible(g, tpg, Compute::DefaultMaxGroups, Compute::DefaultMaxTotalGroups,
+		                                  Compute::DefaultMaxThreads);
+	};
+	PSM_CHECK(ok(4194304, 1, 1, 8) && ok(130560, 1, 1, 64) && ok(2048, 2048, 1, 8));
+	PSM_CHECK(!ok(4194305, 1, 1, 1));       // over in an axis (the old limit allowed 2^23)
+	PSM_CHECK(!ok(2048, 2049, 1, 8));       // over together, each axis fine, 33.6 M threads (old: allowed)
+	PSM_CHECK(!ok(1, 1, 4194305, 64));
+	PSM_CHECK(!ok(100000000, 1, 1, 64));
+	PSM_CHECK(!ok(0xffffffffu, 0xffffffffu, 1, 64)); // (the product does not wrap)
+	PSM_CHECK(!ok(65536, 65536, 1, 1));
+	PSM_CHECK(!ok(4096, 1024, 1024, 1));
 }
 
 PSM_TEST(missing_program_skips) {
@@ -744,6 +839,27 @@ PSM_TEST(dispatches_in_order_see_each_other) {
 	Compute::Dispatch(g_context, g_shaders, Direct(1)); // 8192 = 4096 + 110
 	Sync::WaitIdle();
 	for (uint32_t i = 0; i < 64; i++) PSM_EQ(*Word(8192 + i * 4u), 1220u + i);
+}
+
+// meshnow K5: a kernel expected at start and built only at its first use afterwards counts as a lazy build; one built at
+// start (before MarkBuiltinsReady) or not expected does not, nor does a lookup of one already built.
+PSM_TEST(lookup_after_init_compiles_nothing) {
+	if (PsmTest::Device() == nil) return;
+	NSString* const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+	                       "kernel void k5_a(device uint* d [[buffer(0)]]) { d[0] = 1u; }\n"
+	                       "kernel void k5_b(device uint* d [[buffer(0)]]) { d[0] = 2u; }\n"
+	                       "kernel void k5_c(device uint* d [[buffer(0)]]) { d[0] = 3u; }\n";
+	const auto before = Psm::Compute::LazyBuiltinBuilds();
+	Psm::Compute::ExpectBuiltin("k5_a");
+	Psm::Compute::ExpectBuiltin("k5_b");
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_a", src, @"k5_a") != nil); // at start
+	Psm::Compute::MarkBuiltinsReady();
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_a", src, @"k5_a") != nil); // cached: nothing compiled
+	PSM_EQ(Psm::Compute::LazyBuiltinBuilds(), before);
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_c", src, @"k5_c") != nil); // not expected at start
+	PSM_EQ(Psm::Compute::LazyBuiltinBuilds(), before);
+	PSM_CHECK(Psm::Compute::BuiltinPipeline("k5_b", src, @"k5_b") != nil); // control: expected, left for its first use
+	PSM_EQ(Psm::Compute::LazyBuiltinBuilds(), before + 1);
 }
 
 PSM_TEST_MAIN()

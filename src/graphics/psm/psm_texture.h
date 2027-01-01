@@ -74,8 +74,13 @@ struct TextureStats {
 	uint64_t memory_uploads = 0; // targets taken from guest memory again (NoteMemoryWritten)
 	uint64_t shape_misses = 0; // T#s resolved to guest memory while a target of another shape lived there
 	uint64_t kept         = 0; // small GPU-written surfaces a write next to them did not touch
+	uint64_t grown_kept   = 0; // NPS5_PSM_GROW_KEEPS_WRITTEN: GPU-written images that grew and kept their texels
 	uint64_t alias_fresh = 0, alias_copies = 0; // targets over memory another target wrote since
 	uint64_t dropped_idle = 0, dropped_stale = 0, dropped_bytes = 0; // textures freed, unused
+	uint64_t dropped_rewritten = 0; // ... of those, because every page of the memory was stored to (NPS5_PSM_TARGET_REWRITTEN)
+	uint64_t dropped_reached = 0; // ... of those below, because a newer target reaches into their memory from outside (NPS5_PSM_TARGET_REACHED)
+	// Of the targets that left: drawn again later / asked for by a T# again later, [0] all drawn over, [1] reached from outside.
+	uint64_t drop_redrawn[2] {}, drop_sampled[2] {};
 	uint64_t dropped_targets = 0, dropped_target_bytes = 0; // ... of unused targets whose memory others were drawn over
 	uint64_t trim_grown = 0; // made again with finer levels (a T# asked for them)
 	uint64_t published = 0, published_bytes = 0; // PublishTarget
@@ -89,15 +94,44 @@ void TextureFrameEnd();
 // range that covers a live target replaces its contents at the next use (a clear in memory that
 // psm_target did not turn into a pass clear).
 void NoteMemoryWritten(uint64_t address, uint64_t size);
+// NPS5_PSM_PROVEN_FILL_TAKES_IMAGES=1 (default off): a proven fill's colour images wholly inside it take their memory again
+// (psm_metarules.h ProvenFillTakes). Returns how many.
+uint32_t NoteProvenFill(uint64_t address, uint64_t size, uint32_t word = 0);
+// NPS5_PSM_WRITE_NOTE_ONCE: unchanged = NoteMemoryWritten of a range it was just given changes nothing
+// (no surface was made, written, dropped or refreshed since, no new frame). MemoryNoteChanges: how often
+// NoteMemoryWritten changed anything (its shadow check).
+[[nodiscard]] uint64_t MemoryNoteEpoch();
+[[nodiscard]] uint64_t MemoryNoteChanges();
 // A dispatch about to be encoded reads [address, +size) as a buffer: when that is the memory of one
 // drawn image and nothing newer is in it, its texels go there first. True: they were written.
-bool PublishTarget(uint64_t address, uint64_t size);
+// over_cpu (NPS5_PSM_PUBLISH_LINEAR): also when the CPU wrote the memory after the image was taken (a sentinel).
+bool PublishTarget(uint64_t address, uint64_t size, bool over_cpu = false);
+// NPS5_PSM_PUBLISH_LINEAR=1 (psm_publish_linear.h): the linear images a dispatch writes go to guest memory after it.
+// psm_compute: BeginLinearWrites() before the dispatch's resources are resolved, PublishLinearWrites() once it is encoded
+// (returns how many were put there), CancelLinearWrites() when it is left out. LinearWritesPending(): ranges noted so far.
+[[nodiscard]] bool PublishLinearOn();
+void               BeginLinearWrites();
+[[nodiscard]] int  LinearWritesPending();
+uint32_t           PublishLinearWrites();
+void               CancelLinearWrites();
 // Guest memory unmapped: forget every surface in the range (any thread; applied at the next use).
 void TextureUnmap(uint64_t address, uint64_t size);
 // Tests: NPS5_PSM_TEX_TRIM after TextureInit.
 void TextureTrimForTest(bool trim) noexcept;
+// Tests: NPS5_PSM_STAGING_LIMIT_MB in bytes (0: the default).
+void TextureStagingLimitForTest(uint64_t bytes) noexcept;
 // Tests: NPS5_PSM_GOVERN on/off, and the governor's factor in permille (0: read the real one).
 void TextureGovernForTest(bool on, uint32_t permille) noexcept;
+// Tests: NPS5_PSM_TARGET_REWRITTEN on/off.
+void TextureTargetRewrittenForTest(bool on) noexcept;
+// Tests: NPS5_PSM_GROW_KEEPS_WRITTEN on/off.
+void TextureGrowKeepsForTest(bool on) noexcept;
+// Tests: NPS5_PSM_TARGET_REACHED on/off.
+void TextureTargetReachedForTest(bool on) noexcept;
+// Tests: NPS5_PSM_TARGET_IDLE_FRAMES (0: off).
+void TextureTargetIdleFramesForTest(uint64_t frames) noexcept;
+// Tests: NPS5_PSM_TEX_COMPARE_NONDEPTH, NPS5_PSM_TEX_ADDR_CAP, NPS5_PSM_VIEW_CAP (all default off).
+void TextureReuseForTest(bool compare_nondepth, uint32_t addr_cap, uint32_t view_cap) noexcept;
 
 #ifdef __OBJC__
 
@@ -115,16 +149,47 @@ struct TextureRef {
 	// between calls TouchTexture(surface) first (surface null: a null texture, nothing to call).
 	bool           stable      = false;
 	void*          surface     = nullptr;
+	// NPS5_PSM_BIND_PLAN: stable, and no compression data in play (no clear to wait for, no meta to note).
+	bool           plannable   = false;
 };
 // What GetTexture does for a surface it has found: contents brought up to date, its use noted.
 // TextureStamp() moves when that replaced the texture.
 void TouchTexture(void* surface);
+// A "surf" line of a TextureRef's surface (diagnosis: NPS5_PSM_CAPTURE_AFTER_LEVEL).
+void LogSurface(const char* what, void* surface);
 // Changes whenever a stable answer may; 0: none may be kept now.
 [[nodiscard]] uint64_t TextureStamp() noexcept;
+// NPS5_PSM_BIND_PLAN (psm_bindplan.h), recording thread. Global: 0 while no plan may be used (strict,
+// unmaps or failed uploads pending), else it moves when the guest map changes or any surface is dropped
+// (plans hold surface pointers). Generation of a surface / of an address: moves whenever what a T# of
+// that address resolves to may (a surface made there, turned target, first written, recreated, its
+// first level changed). PlanTouch: TouchTexture, then the surface's serial; 0: it may not be bound
+// from a plan now (a target, a mirror's copy, compression data).
+[[nodiscard]] uint64_t TexturePlanGlobal() noexcept;
+[[nodiscard]] uint64_t TexturePlanSurfaceGen(const void* surface) noexcept;
+[[nodiscard]] uint64_t TexturePlanAddressGen(uint64_t address) noexcept;
+[[nodiscard]] uint64_t TexturePlanTouch(void* surface);
+// The per-address generations are kept only with NPS5_PSM_BIND_PLAN set (rcreview 12-15: with the word off the map grew by
+// every address ever moved and nothing read it); a surface's own generation always moves. Tests: track without the word.
+void                   TexturePlanTrackAddresses(bool on) noexcept;
+[[nodiscard]] size_t   TexturePlanAddressCount() noexcept;
+// The guest address of a T# (BASE_ADDRESS).
+[[nodiscard]] uint64_t TextureAddressOf(const uint32_t* words) noexcept;
+struct TexturePlanCounts {
+	uint64_t moves = 0, drops = 0;
+};
+[[nodiscard]] TexturePlanCounts GetTexturePlanCounts() noexcept;
 
 // The texture for a T# (8 dwords; 4 with use.r128). Uploads or re-uploads guest data when needed.
 // Storage use: marks the surface as GPU-written by the current command buffer.
 TextureRef GetTexture(const uint32_t* words, const ViewUse& use);
+// (Logs.) The compression data a T# names, whether it says compressed, and whether a fast clear of that data or a buffer
+// fill of the image's memory is waiting.
+struct TextureMetaFacts {
+	uint64_t meta = 0, raw_meta = 0;
+	bool     compressed = false, clear_waits = false, fill_waits = false;
+};
+[[nodiscard]] TextureMetaFacts TextureMetaOf(const uint32_t* words, const ViewUse& use);
 // The same for a recompiler resource + its descriptor value (StagePrep::resources.images[i]).
 // mip: element k of a storage binding with mip_count > 1 (one array element per mip).
 inline TextureRef GetTexture(const ShaderRecompiler::IR::ImageResource& resource,
@@ -137,6 +202,8 @@ inline TextureRef GetTexture(const ShaderRecompiler::IR::ImageResource& resource
 // A sampler for an S# (4 dwords). Created with supportArgumentBuffers; point: force point filtering
 // (SamplerResource::force_point_filtering). Never nil, never freed.
 id<MTLSamplerState> GetSampler(const uint32_t* words, bool point = false);
+// The descriptor GetSampler makes of an S# (a new object each call; NPS5_PSM_DISPCAP notes it for the replay).
+MTLSamplerDescriptor* SamplerDescriptor(const uint32_t* words, bool point = false);
 // Its resource id, for argument buffers (recording thread).
 MTLResourceID GetSamplerId(const uint32_t* words, bool point = false);
 [[nodiscard]] inline uint64_t SamplerResourceId(id<MTLSamplerState> sampler) {
@@ -152,12 +219,17 @@ MTLResourceID GetSamplerId(const uint32_t* words, bool point = false);
 // Guest bytes the CPU wrote last are uploaded first (upload command buffer; not fresh). Never ends
 // the open pass unless it replaces the object (then EndPass(EndReason::Blit) and a copy).
 id<MTLTexture> AcquireTarget(const SurfaceDesc& desc, bool* fresh = nullptr);
+// The same, with `usage` added for good (the contents are copied into the new texture once; nil: no such target yet,
+// or it cannot be made). NPS5_PSM_MFX_DIRECT: ShaderWrite, so that MetalFX writes the title's target itself.
+id<MTLTexture> WidenTarget(const SurfaceDesc& desc, MTLTextureUsage usage);
 // Alternative: a texture psmrt made itself becomes the surface's texture.
 void RegisterRenderTarget(const SurfaceDesc& desc, id<MTLTexture> texture);
 // A pass (or a copy/resolve) wrote the surface: the texture is newer than guest memory.
 void MarkTargetWritten(uint64_t address);
 // The newest texture at an address (video-out present, resolves, readbacks); nil when none.
 id<MTLTexture> FindSurface(uint64_t address);
+// Whether the last T# of the image at `address` whose texture is `texture` named `meta` as its compression data.
+[[nodiscard]] bool TextureNamesMeta(uint64_t address, id<MTLTexture> texture, uint64_t meta);
 // The same, to show on screen: a view of the stored (sRGB-encoded) values with alpha 1.
 // swap_red_blue: the display buffer's format is B8G8R8A8 / B10G10R10A2 / B16G16R16A16 (textures keep
 // the guest's byte order).

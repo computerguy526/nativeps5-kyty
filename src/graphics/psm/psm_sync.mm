@@ -1,21 +1,32 @@
 // psm: timeline, completion operations, fences, CP memory packets (psm_sync.h).
 
+#if defined(KEEL_GPU)
+#include "keel/threads.h"
+#endif
+#include "graphics/psm/psm_texlife.h"
 #include "graphics/psm/psm_sync.h"
+#include "keel/stall.h"
+#include "graphics/psm/psm_hold_logic.h"
+#include "graphics/psm/psm_lead.h"
 
 #include "graphics/psm/psm_guard.h"
 
 #include "common/guestAddress.h"
 #include "graphics/psm/psm.h"
+#include "graphics/psm/psm_qos.h"
+#include "graphics/psm/psm_flightrec.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
 #include "graphics/psm/psm_memory.h"
 #include "graphics/psm/psm_order.h"
 #include "graphics/psm/psm_pass.h"
 #include "graphics/psm/psm_query_batch.h"
+#include "graphics/psm/psm_readwho.h"
 #include "graphics/psm/psm_settings.h"
 #include "graphics/psm/psm_stage.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
+#include "hybrid/exitReason.h"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <execinfo.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,7 +46,12 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+namespace Libs::Graphics::Psm {
+void LogClampCounters() noexcept; // psm_draw.mm
+void LogReadWatch(const char* when); // psm_pointer_reads.cpp (psm_read_watch.h)
+}
 namespace Libs::Graphics::Psm::Sync {
 
 namespace {
@@ -47,6 +64,7 @@ struct Op {
 	Common::UniqueFunction<void> fn;
 	uint64_t                     tick  = 0;
 	uint64_t                     after = 0; // the draws queued before it (SetDrawOrder)
+	OpKind                       kind  = OpKind::Generic;
 };
 
 // A CPU fill/copy larger than this goes to the GPU even without pending GPU work on its range.
@@ -66,9 +84,10 @@ struct AtomicStats {
 	    fills_gpu {0}, fills_held {0}, copies_cpu {0}, copies_gpu {0}, writes_gpu {0}, writes_cpu {0}, label_fills {0}, query_results {0}, query_flushes {0}, query_clears {0}, gpu_ns {0}, cb_errors {0},
 	    ptr_reads {0}, ptr_ticks {0}, vertex_waits {0}, memory_passes {0}, vertex_samples {0}, vertex_needs {0},
 	    order_none {0}, order_older {0}, order_newest {0}, loose_encoders {0}, loose_dispatches {0}, loose_none {0},
-	    loose_older {0}, loose_newest {0}, dispatches_held {0};
-	std::atomic<uint64_t> progress_waits {0}, progress_ns {0};
+	    loose_older {0}, loose_newest {0}, dispatches_held {0}, held_across {0};
+	std::atomic<uint64_t> progress_waits {0}, progress_ns {0}, run_ons {0};
 	std::array<std::atomic<uint64_t>, N<VertexWhy>()> order_why {};
+	std::array<std::atomic<uint64_t>, N<HoldNo>()>    hold_no {};
 };
 
 // The newest tick that reads each 16 KiB guest page (40-bit space): a lazily backed reservation.
@@ -169,7 +188,11 @@ struct State {
 	bool loose_turns = false, loose_next = false, compute_loose = false, loose_open = false, guest_dispatch = false, plan_reads_anywhere = false;
 	bool         fences     = true;
 	bool         sync_all   = false; // diagnosis: every stage of an encoder waits for all earlier ones
+	bool              wait_order_on = false; // NPS5_PSM_WAIT_ORDER (psm_order.h WaitOrder)
+	std::atomic<bool> wait_passed {false};   // a wait passed on a pending label since the last pass began (any thread)
+	WaitOrder         wait_order;
 	bool         serial     = false; // diagnosis: every flush waits for the GPU
+	uint64_t     lead_max   = 0;     // NPS5_PSM_LEAD_MAX (psm_lead.h): 0 off
 	bool         track      = false; // image hazards are Metal's (TrackImages)
 	uint64_t     encoder_serial = 0;
 	bool         concurrent = false, concurrent_turns = false, concurrent_open = false, collects = false;
@@ -198,6 +221,8 @@ struct State {
 		id<MTLBuffer> buffer  = nil;
 		uint64_t      offset  = 0;
 		uint32_t      dwords = 0, value = 0;
+		id<MTLBuffer> src    = nil; // a staged write (NPS5_PSM_WD_HOLD): copied, not filled
+		uint64_t      src_offset = 0;
 	};
 	std::vector<SmallFill> small_fills;
 
@@ -208,6 +233,7 @@ struct State {
 		bool        write = false;
 	};
 	bool                  hold = false, plans = false;
+	uint32_t              hold_across = 0; // NPS5_PSM_HOLD_ACROSS: how many may stay held past a pass begin
 	std::vector<std::function<void(id<MTLComputeCommandEncoder>)>> held;
 	std::vector<Range>    held_ranges, plan_ranges;
 	std::vector<ImageUse> held_images, plan_images;
@@ -227,7 +253,7 @@ thread_local bool t_runner = false;
 
 const char* CauseName(FlushCause c) {
 	static constexpr const char* names[] = {"slice", "eop",    "flip", "cpuread",
-	                                        "proxy", "finish", "wait", "other", "pass"};
+	                                        "proxy", "finish", "wait", "other", "pass", "dry"};
 	return names[static_cast<int>(c)];
 }
 
@@ -271,6 +297,10 @@ void Completed(uint64_t tick) {
 void EventThread(id<MTLSharedEvent> event) {
 	pthread_setname_np("psm events");
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Completion, nullptr); // KEEL_QOS_ROLES=1 only
+#endif
+	Qos::RegisterThread("psm events"); // NPS5_PSM_QOS_RT=1 with NPS5_QOS_GPU=rt only
 	auto& s = S();
 	for (;;) {
 		{
@@ -295,6 +325,10 @@ void RunnerThread() {
 	t_runner = true;
 	pthread_setname_np("psm completion");
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#if defined(KEEL_GPU)
+	(void)Keel::Threads::ApplyRole(Keel::Threads::Role::Completion, nullptr); // KEEL_QOS_ROLES=1 only
+#endif
+	Qos::RegisterThread("psm completion"); // NPS5_PSM_QOS_RT=1 with NPS5_QOS_GPU=rt only
 	auto&            s = S();
 	std::unique_lock lock(s.mutex);
 	for (;;) {
@@ -317,7 +351,7 @@ void RunnerThread() {
 					PSM_LOG("gpu: command buffer of tick %llu did not complete in %.1f s",
 					        static_cast<unsigned long long>(tick), static_cast<double>(age) / 1e9);
 					lock.unlock();
-					FatalGpu("GPU command buffer timeout");
+					FatalGpu("GPU command buffer timeout", Hybrid::ExitReason::Code(Hybrid::ExitReason::Reason::GpuStall));
 				}
 			}
 			continue;
@@ -330,6 +364,12 @@ void RunnerThread() {
 		auto*      hook_context = s.hook_context;
 		lock.unlock();
 		@autoreleasepool {
+			Keel::Stall::Scope running(Keel::Stall::Site::Priority, op.tick, 1); // (b 1: the runner runs it)
+			if (op.kind == OpKind::EopInterrupt && Keel::Stall::Inject::Take(Keel::Stall::Inject::Where::Eop)) [[unlikely]] {
+				PSM_LOG("NPS5_STALL_INJECT eop: the end-of-pipe interrupt operation of tick %llu blocks the runner (test)",
+				        static_cast<unsigned long long>(op.tick));
+				Keel::Stall::Inject::Hold();
+			}
 			op.fn();
 			op.fn = {};
 			if (hook != nullptr) {
@@ -358,6 +398,10 @@ void ReportCommandBufferError(uint64_t tick, id<MTLCommandBuffer> cb) {
 			        info.label != nil ? info.label.UTF8String : "", static_cast<long>(info.errorState));
 		}
 	}
+	LogReadWatch("at the error"); // NPS5_PSM_READ_WATCH (off: nothing)
+	LogClampCounters(); // NPS5_PSM_CLAMP_DRAWS (off: nothing): what the records of indirect draws were like so far
+	Memory::DumpMemLog(tick); // NPS5_PSM_MEMLOG (off): the windows of the faulting tick
+	TexLife::DumpAtError(tick); // NPS5_PSM_TEXLIFE (off): texture objects destroyed while the tick was in flight
 	// With the guard every error goes through its one door (psm_guard.h): it keeps the out-of-memory allowance,
 	// writes what was in flight and which buffer was at fault, learns the deny entry and leaves the process itself.
 	// Leaving here first (rc 70) left no report and no deny entry (a GPU recovery in a laptop run, 2026-12-11).
@@ -382,7 +426,7 @@ void ReportCommandBufferError(uint64_t tick, id<MTLCommandBuffer> cb) {
 	}
 	if (!s.error_continue) {
 		s.lost.store(true);
-		FatalGpu("GPU command buffer error");
+		FatalGpu("GPU command buffer error", Hybrid::ExitReason::Code(Hybrid::ExitReason::Reason::GpuError));
 	}
 }
 
@@ -407,7 +451,12 @@ void Initialize() {
 	s.concurrent_turns = EnvInt("NPS5_PSM_CONCURRENT", 0) == 2;
 	s.track          = EnvBool("NPS5_PSM_TRACK", false);
 	s.hold           = EnvBool("NPS5_PSM_HOLD_DISPATCH", false);
+	s.hold_across    = s.hold ? static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_HOLD_ACROSS", 0), 0, 64)) : 0u;
 	s.sync_all      = EnvBool("NPS5_PSM_SYNC_ALL", false);
+	s.wait_order_on = EnvBool("NPS5_PSM_WAIT_ORDER", false);
+	if (s.wait_order_on) {
+		PSM_LOG("sync: passes behind a wait passed on a pending label wait for everything before them (NPS5_PSM_WAIT_ORDER=1)");
+	}
 	s.vertex_turns   = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 2;
 	s.vertex_precise = EnvInt("NPS5_PSM_VERTEX_WAIT", 0) == 1;
 	if (const auto mode = EnvInt("NPS5_PSM_VERTEX_WAIT", 0); mode == 3 || mode == 4) {
@@ -426,6 +475,11 @@ void Initialize() {
 		}
 	}
 	s.serial         = EnvBool("NPS5_PSM_SERIAL", false);
+	s.lead_max       = ParseLeadMax(std::getenv("NPS5_PSM_LEAD_MAX"));
+	if (s.lead_max != 0) {
+		PSM_LOG("sync: a flush waits for the GPU when the open tick is more than %llu ahead of the completed one (NPS5_PSM_LEAD_MAX)",
+		        static_cast<unsigned long long>(s.lead_max));
+	}
 	id<MTLDevice> device = Device();
 	s.fence_all       = [device newFence];
 	s.fence_all.label = @"psm all";
@@ -490,6 +544,10 @@ uint64_t KnownGpuTick() noexcept {
 	return S().completed.load(std::memory_order_acquire);
 }
 
+const std::atomic<uint64_t>* CompletedTickWord() noexcept {
+	return &S().completed;
+}
+
 void SetRecordingThreadCheck(bool (*is_recording_thread)()) noexcept {
 	S().recording.store(is_recording_thread, std::memory_order_relaxed);
 }
@@ -540,6 +598,12 @@ bool DeviceLost() noexcept {
 	return S().lost.load(std::memory_order_relaxed);
 }
 
+static std::atomic<CompletionTimes> g_completion_times {nullptr};
+
+void SetCompletionTimes(CompletionTimes hook) noexcept {
+	g_completion_times.store(hook, std::memory_order_relaxed);
+}
+
 uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 	auto&      s    = S();
 	if (!s.small_fills.empty() || !s.held.empty()) {
@@ -571,6 +635,10 @@ uint64_t OnCommit(id<MTLCommandBuffer> cb) {
 		}
 		if (done.status == MTLCommandBufferStatusError || Guard::Injected(done)) {
 			ReportCommandBufferError(tick, done);
+		}
+		// NPS5_PSM_EOP_CBTIME: the tick's GPU times, before it counts as complete (psm_eop_clock.h).
+		if (const auto times = g_completion_times.load(std::memory_order_relaxed); times != nullptr) [[unlikely]] {
+			times(tick, done.GPUStartTime, done.GPUEndTime);
 		}
 		Completed(tick);
 	}];
@@ -625,6 +693,11 @@ uint64_t Flush(FlushCause cause, bool force) {
 	if (s.serial && !t_runner) {
 		Wait(CurrentTick() - 1, WaitReason::Tick);
 	}
+	if (s.lead_max != 0 && !t_runner) {
+		if (const auto tick = LeadWaitTick(CurrentTick(), KnownGpuTick(), s.lead_max); tick != 0) {
+			Wait(tick, WaitReason::LeadBound);
+		}
+	}
 	PopReadyOperations();
 	constexpr uint64_t MaxLead = 128;
 	if (CurrentTick() > MaxLead && !t_runner) {
@@ -652,9 +725,16 @@ void Wait(uint64_t tick, WaitReason reason) {
 	}
 	const auto start = NowNs();
 	{
-		std::unique_lock lock(s.mutex);
+		// KEEL_STALL_WATCH: registered only once the wait has blocked for one 20 ms period (a short wait never writes the table),
+		// with the age of the whole wait.
+		const uint64_t     stall_stamp = Keel::Stall::On() ? Keel::Stall::Stamp() : 0;
+		Keel::Stall::LazyScope waiting;
+		std::unique_lock   lock(s.mutex);
 		while (s.completed.load(std::memory_order_relaxed) < tick && !s.lost.load()) {
 			s.done_cv.wait_for(lock, std::chrono::milliseconds(20));
+			if (stall_stamp != 0 && s.completed.load(std::memory_order_relaxed) < tick) {
+				waiting.NoteSince(stall_stamp, Keel::Stall::Site::GpuTick, tick, static_cast<uint64_t>(reason));
+			}
 			if (!recording && tick >= s.current.load(std::memory_order_relaxed) &&
 			    NowNs() - start > 100'000'000u) {
 				break; // the recording thread did not commit it: it may wait for this thread
@@ -663,8 +743,10 @@ void Wait(uint64_t tick, WaitReason reason) {
 	}
 	const auto r = static_cast<int>(reason);
 	s.stats.waits[r].fetch_add(1, std::memory_order_relaxed);
-	s.stats.wait_ns[r].fetch_add(NowNs() - start, std::memory_order_relaxed);
+	const auto waited = NowNs() - start;
+	s.stats.wait_ns[r].fetch_add(waited, std::memory_order_relaxed);
 	GetCounters().waits.fetch_add(1, std::memory_order_relaxed);
+	Fr::Wait(static_cast<uint64_t>(r), waited / 1000u, tick, s.completed.load(std::memory_order_relaxed));
 }
 
 uint64_t Activity() noexcept {
@@ -680,6 +762,9 @@ void WaitProgress(uint32_t us) {
 		return s.completed.load(std::memory_order_relaxed) != done || s.lost.load();
 	});
 	lock.unlock();
+	if (s.lost.load()) { // (nothing will progress: whoever waits asks again at once, until the process has ended)
+		std::this_thread::sleep_for(std::chrono::microseconds(us));
+	}
 	s.stats.progress_waits.fetch_add(1, std::memory_order_relaxed);
 	s.stats.progress_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
 }
@@ -794,12 +879,25 @@ void CommitBeforePass() {
 	(void)Commit(CauseName(FlushCause::Pass));
 }
 
+void CommitDry() {
+	S().stats.flushes[static_cast<int>(FlushCause::Dry)].fetch_add(1, std::memory_order_relaxed);
+	(void)Commit(CauseName(FlushCause::Dry));
+}
+
+void NoteRunOn() noexcept {
+	S().stats.run_ons.fetch_add(1, std::memory_order_relaxed);
+}
+
 void NoteFlushHeld() noexcept {
 	S().stats.flushes_held.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool FrameDoneWaits() noexcept {
-	return FrameWordsNow().done;
+	if (!FrameWordsNow().done) {
+		return false;
+	}
+	static const bool turns = EnvInt("NPS5_PSM_MESH_TURNS", 0) == 2; // (measurement: psm_settings.h FrameDoneTurnOn)
+	return !turns || Settings::FrameDoneTurnOn(true, GetCounters().presents.load(std::memory_order_relaxed));
 }
 
 uint64_t RecordedTick() noexcept {
@@ -819,14 +917,14 @@ void WaitIdle(WaitReason reason) {
 
 // --- completion operations --------------------------------------------------------------------
 
-void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind /*kind*/) {
+void DeferPriorityOperation(Common::UniqueFunction<void>&& op, OpKind kind) {
 	auto&      s      = S();
 	const auto queued = s.draw_queued.load(std::memory_order_relaxed);
 	const auto after  = queued != nullptr ? queued() : 0u;
 	{
 		std::lock_guard lock(s.mutex);
 		const auto      tick = s.current.load(std::memory_order_relaxed);
-		s.priority.push_back({std::move(op), tick, after});
+		s.priority.push_back({std::move(op), tick, after, kind});
 		s.activity.fetch_add(1, std::memory_order_relaxed);
 		s.priority_tick.store(tick, std::memory_order_relaxed);
 	}
@@ -861,6 +959,7 @@ static void PopOperations(bool wait_for_priority) {
 				if (!wait_for_priority || t_runner) {
 					return;
 				}
+				Keel::Stall::Scope waiting(Keel::Stall::Site::Drain, tick);
 				s.done_cv.wait(lock, [&] { return PriorityDoneLocked(s, tick); });
 			}
 			op = std::move(s.pending.front());
@@ -888,8 +987,11 @@ void WaitPriorityOperations(uint64_t tick) {
 	if (tick >= CurrentTick() && CurrentTickHasPriorityWork() && Recording()) {
 		(void)Flush(FlushCause::Wait);
 	}
-	std::unique_lock lock(s.mutex);
+	const uint64_t     stall_stamp = Keel::Stall::On() ? Keel::Stall::Stamp() : 0; // registered once the first wait timed out
+	Keel::Stall::LazyScope waiting;
+	std::unique_lock   lock(s.mutex);
 	while (!PriorityDoneLocked(s, tick) && !s.lost.load()) {
+		if (stall_stamp != 0) waiting.NoteSince(stall_stamp, Keel::Stall::Site::Priority, tick, 0);
 		s.done_cv.wait_for(lock, std::chrono::milliseconds(100));
 	}
 }
@@ -956,8 +1058,12 @@ void OnRenderEncoderBegin(id<MTLRenderCommandEncoder> encoder) {
 		s.order_on    = on;
 	}
 	BeganEncoder(false);
+	if (s.wait_order_on && s.wait_passed.exchange(false, std::memory_order_acq_rel)) {
+		s.wait_order.Passed(s.encoder_serial);
+	}
 	const bool all     = s.sync_all || turned || std::exchange(s.vertex_wait_next, false) ||
-	                 (!s.vertex_precise && s.vertex_images_until > CurrentTick());
+	                 (!s.vertex_precise && s.vertex_images_until > CurrentTick()) ||
+	                 (s.wait_order_on && s.wait_order.Needs(DoneEncoder()));
 	s.pass_waits       = all;
 	if (!s.fences || s.fence_all == nil) {
 		return;
@@ -1137,7 +1243,29 @@ void BeginDispatchRanges() noexcept {
 
 bool MayHoldDispatch() noexcept {
 	const auto& s = S();
-	return s.plans && s.pass_open && s.held.size() < 16;
+	return s.plans && s.pass_open && s.held.size() < HoldLogic::Cap(s.hold_across);
+}
+
+bool HoldWanted() noexcept {
+	const auto& s = S();
+	return s.hold && s.pass_open;
+}
+
+void NoteHoldRefused(HoldNo why) noexcept {
+	S().stats.hold_no[static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteHeldAcross() noexcept {
+	S().stats.held_across.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32_t HoldAcross() noexcept {
+	return S().hold_across;
+}
+
+bool HeldClearOf(const void* image, uint64_t address, uint64_t bytes) noexcept {
+	const auto& s = S();
+	return HoldLogic::ClearOfAttachment(s.held_ranges, s.held_images, image, address, bytes);
 }
 
 bool HoldsDispatches() noexcept {
@@ -1299,6 +1427,13 @@ void NotePassWritesMemory() {
 		if (s.marks != nullptr) {
 			s.pending_writes.Settle(s.encoder_serial, false, *s.marks);
 		}
+	}
+}
+
+void NoteWaitPassedAhead() noexcept {
+	auto& s = S();
+	if (s.wait_order_on) [[unlikely]] {
+		s.wait_passed.store(true, std::memory_order_release);
 	}
 }
 
@@ -1492,13 +1627,35 @@ void Barrier(BarrierKind kind) {
 
 namespace Libs::Graphics::Psm::Compute {
 
+namespace {
+std::mutex                      g_builtin_mutex;
+std::vector<std::string>        g_expected_builtins; // (g_builtin_mutex)
+std::atomic<bool>               g_builtins_ready {false};
+std::atomic<uint64_t>           g_lazy_builds {0};
+} // namespace
+
+void ExpectBuiltin(const char* key) {
+	std::lock_guard lock(g_builtin_mutex);
+	g_expected_builtins.emplace_back(key);
+}
+void MarkBuiltinsReady() {
+	g_builtins_ready.store(true, std::memory_order_release);
+}
+uint64_t LazyBuiltinBuilds() {
+	return g_lazy_builds.load(std::memory_order_relaxed);
+}
+
 id<MTLComputePipelineState> BuiltinPipeline(const char* key, NSString* source, NSString* function) {
-	static std::mutex                                                   mutex;
 	static std::unordered_map<std::string, id<MTLComputePipelineState>> cache;
-	std::lock_guard                                                     lock(mutex);
+	std::lock_guard                                                     lock(g_builtin_mutex);
 	const auto it = cache.find(key);
 	if (it != cache.end()) {
 		return it->second;
+	}
+	if (g_builtins_ready.load(std::memory_order_acquire) &&
+	    std::find(g_expected_builtins.begin(), g_expected_builtins.end(), key) != g_expected_builtins.end()) {
+		g_lazy_builds.fetch_add(1, std::memory_order_relaxed);
+		PSM_LOG("driver kernel %s built at its first use, not at start (lazy build)", key);
 	}
 	NSError*        error   = nil;
 	id<MTLLibrary>  library = [Device() newLibraryWithSource:source options:nil error:&error];
@@ -1664,6 +1821,7 @@ uint8_t* HostWritable(uint64_t address, uint64_t size) {
 	if (!Memory::IsMapped(address, size)) {
 		return nullptr;
 	}
+	Memory::LogGuestWrite("a fill or copy on the CPU", address, size);
 	(void)Memory::NoteCpuWrite(address, size);
 	return Guest::Ptr<uint8_t>(address);
 }
@@ -1677,12 +1835,35 @@ static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder) {
 		BeforeDispatch(encoder, true);
 		[encoder setComputePipelineState:pipeline];
 		bool first = true;
+		bool copies = false; // the pipeline set is the fill's
+		id<MTLComputePipelineState> copy_pipeline = nil; // (found with the first staged write)
 		for (const auto& fill: s.small_fills) {
 			if (s.concurrent_open && !std::exchange(first, false)) {
 				[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers]; // two may be to one address
 			}
 			if (s.marks != nullptr) {
 				s.marks->Note(fill.address, fill.address + fill.dwords * 4u, s.encoder_serial);
+			}
+			if (fill.src != nil) {
+				if (copy_pipeline == nil) {
+					copy_pipeline = Compute::BuiltinPipeline("psm_copy", g_kernels, @"psm_copy");
+				}
+				if (copy_pipeline == nil) {
+					continue;
+				}
+				if (!copies) {
+					[encoder setComputePipelineState:copy_pipeline];
+					copies = true;
+				}
+				[encoder setBuffer:fill.buffer offset:fill.offset atIndex:0];
+				[encoder setBuffer:fill.src offset:fill.src_offset atIndex:1];
+				const auto group = std::min<uint64_t>(copy_pipeline.maxTotalThreadsPerThreadgroup, 256);
+				[encoder dispatchThreads:MTLSizeMake(fill.dwords, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint64_t>(group, fill.dwords), 1, 1)];
+				continue;
+			}
+			if (copies) {
+				[encoder setComputePipelineState:pipeline];
+				copies = false;
 			}
 			[encoder setBuffer:fill.buffer offset:fill.offset atIndex:0];
 			[encoder setBytes:&fill.value length:sizeof(fill.value) atIndex:1];
@@ -1694,6 +1875,8 @@ static void EncodeSmallFills(id<MTLComputeCommandEncoder> encoder) {
 }
 
 // --- CP memory packets ------------------------------------------------------------------------
+
+static void PacketWrote(); // (MemoryHooks)
 
 void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	auto&      s      = S();
@@ -1721,7 +1904,8 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	if (bytes >= 65536u && ConsumeSurfaceFill(dst, bytes, value)) {
 		return; // a surface's next pass clears instead
 	}
-	const bool gpu = Memory::IsGpuWritten(dst, bytes) ||
+	static const bool cp_gpu_writes = EnvBool("NPS5_PSM_CP_GPU_WRITES", false); // psm_snapinputs.h (off)
+	const bool gpu = (cp_gpu_writes && GpuBusy()) || Memory::IsGpuWritten(dst, bytes) ||
 	                 (!IsPolledLabel(dst, bytes) &&
 	                  (bytes > CpuCopyLimit || GpuBusy() || ReadPending(dst, bytes)));
 	if (!gpu) {
@@ -1745,6 +1929,26 @@ void FillBuffer(uint64_t dst, uint64_t bytes, uint32_t value, bool dst_gds) {
 	}
 	(void)EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, ref.size / 4u);
 	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
+}
+
+bool FillOwn(uint64_t dst, uint64_t bytes, uint32_t value) {
+	auto& s = S();
+	if (bytes < 4u || ((dst | bytes) & 3u) != 0) {
+		return false;
+	}
+	const auto ref = Memory::ResolveOrdered(dst, bytes);
+	if (!ref || ref.size < bytes) {
+		return false;
+	}
+	NoteGpuWrite(dst, bytes);
+	NoteSmallWrite(dst, bytes);
+	if (!EncodeDwords("psm_fill", ref.buffer, ref.offset, nil, 0, value, bytes / 4u)) {
+		return false;
+	}
+	s.stats.fills_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
+	return true;
 }
 
 bool LabelFill(uint64_t dst, uint64_t bytes, uint32_t value) {
@@ -1850,6 +2054,7 @@ void CopyBuffer(uint64_t dst, uint64_t src, uint64_t bytes, bool dst_gds, bool s
 		                         size:size];
 	}
 	s.stats.copies_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
 }
 
 bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
@@ -1859,7 +2064,8 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	// A label-sized write goes to the GPU timeline only over memory recorded work writes or reads
 	// (a label on the GPU timeline makes the command processor's own wait for it drain the GPU).
 	// A larger one is data: always behind the recorded work.
-	if (!Memory::IsGpuWritten(dst, bytes) && !ReadPending(dst, bytes) &&
+	static const bool cp_gpu_writes = EnvBool("NPS5_PSM_CP_GPU_WRITES", false); // psm_snapinputs.h (off)
+	if (!(cp_gpu_writes && GpuBusy()) && !Memory::IsGpuWritten(dst, bytes) && !ReadPending(dst, bytes) &&
 	    (bytes <= 8u || !GpuBusy())) {
 		S().stats.writes_cpu.fetch_add(1, std::memory_order_relaxed);
 		return false;
@@ -1868,17 +2074,38 @@ bool TryWriteDataGpu(uint64_t dst, const void* data, uint64_t bytes) {
 	if (!ref || ref.size < bytes) {
 		return false;
 	}
-	const auto staged = Memory::Upload(data, bytes, 16);
-	if (staged.buffer == nil) {
-		return false;
+	static const bool wd_hold = EnvBool("NPS5_PSM_WD_HOLD", false);
+	Memory::UploadRef staged;
+	if (!wd_hold) { // (the word off: as it was, the upload first)
+		staged = Memory::Upload(data, bytes, 16);
+		if (staged.buffer == nil) {
+			return false;
+		}
 	}
 	NoteGpuWrite(dst, bytes);
 	NoteSmallWrite(dst, bytes);
+	if (auto& s = S(); HoldLogic::MayQueueWrite(wd_hold, s.pass_open, bytes, s.small_fills.size())) [[unlikely]] {
+		staged = Memory::Upload(data, bytes, 16);
+		if (staged.buffer != nil) {
+			s.small_fills.push_back({dst, ref.buffer, ref.offset, static_cast<uint32_t>(bytes / 4u), 0, staged.buffer, staged.offset});
+			s.stats.fills_held.fetch_add(1, std::memory_order_relaxed);
+			s.stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
+			PacketWrote();
+			return true;
+		}
+	}
+	if (wd_hold) {
+		staged = Memory::Upload(data, bytes, 16);
+		if (staged.buffer == nil) {
+			return false;
+		}
+	}
 	if (!EncodeDwords("psm_copy", ref.buffer, ref.offset, staged.buffer, staged.offset, 0,
 	                  bytes / 4u)) {
 		return false;
 	}
 	S().stats.writes_gpu.fetch_add(1, std::memory_order_relaxed);
+	PacketWrote();
 	return true;
 }
 
@@ -2093,6 +2320,14 @@ void AddMemoryHooks(const MemoryHooks& hooks) noexcept {
 	}
 }
 
+static void PacketWrote() {
+	for (uint32_t i = 0; i < g_hooks_count; i++) {
+		if (g_hooks[i].packet_wrote != nullptr) {
+			g_hooks[i].packet_wrote();
+		}
+	}
+}
+
 void NotePointerWrites() {
 	g_pointer_tick.store(CurrentTick(), std::memory_order_relaxed);
 	for (uint32_t i = 0; i < g_hooks_count; i++) {
@@ -2149,6 +2384,18 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 		        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
 		        static_cast<unsigned long long>(tick),
 		        static_cast<unsigned long long>(CurrentTick()));
+		// NPS5_PSM_READ_WHO=1 (off): which reader it was (psm_readwho.h).
+		static const bool who = EnvBool("NPS5_PSM_READ_WHO", false);
+		if (who) {
+			void*      frames[16];
+			const int  n       = backtrace(frames, 16);
+			char**     symbols = backtrace_symbols(frames, n);
+			if (symbols != nullptr) {
+				std::vector<std::string> lines(symbols + 1, symbols + n); // (not this function)
+				std::free(symbols);
+				PSM_LOG("  read by: %s", ReadWho::Chain(lines, 12).c_str());
+			}
+		}
 	}
 	if (size <= 8u && known != 0) {
 		auto&           s = S();
@@ -2157,19 +2404,42 @@ bool OnCpuRead(uint64_t address, uint64_t size) {
 			s.labels.insert(address);
 		}
 	}
+	// NPS5_PSM_READ_WHO_MS=<ms> (off): the call chain of reads that waited at least that long (psm_readwho.h SlowReads).
+	static const uint64_t slow_ns = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_READ_WHO_MS", 0), 0)) * 1'000'000u;
+	void*                 frames[16];
+	const int             depth = slow_ns != 0 ? backtrace(frames, 16) : 0;
 	const auto start = NowNs();
 	Wait(tick, WaitReason::CpuRead);
 	{
 		auto&           s = S();
 		std::lock_guard lock(s.labels_mutex);
+		const auto      waited = NowNs() - start;
 		if (s.read_waits.size() < 512 || s.read_waits.contains(address)) {
 			auto& entry = s.read_waits[address];
 			entry.size  = size;
 			entry.count++;
-			entry.ns += NowNs() - start;
+			entry.ns += waited;
+		}
+		static ReadWho::SlowReads slow(slow_ns);
+		// NPS5_PSM_READ_WHO_FROM=<presents> (0): only reads from that present on (steady state, not the level's first frames).
+		static const uint64_t slow_from = static_cast<uint64_t>(std::max<int64_t>(EnvInt("NPS5_PSM_READ_WHO_FROM", 0), 0));
+		if (depth > 1 && GetCounters().presents.load(std::memory_order_relaxed) >= slow_from && slow.Take(address, waited)) {
+			if (char** symbols = backtrace_symbols(frames, depth); symbols != nullptr) {
+				std::vector<std::string> lines(symbols + 1, symbols + depth);
+				std::free(symbols);
+				PSM_LOG("slow cpu read 0x%llx+0x%llx waited %.2f ms (tick %llu): %s", static_cast<unsigned long long>(address),
+				        static_cast<unsigned long long>(size), static_cast<double>(waited) / 1e6, static_cast<unsigned long long>(tick),
+				        ReadWho::Chain(lines, 14).c_str());
+			}
 		}
 	}
 	return true;
+}
+
+uint64_t PendingWriteTick(uint64_t address, uint64_t size) noexcept {
+	SettleQueuedWrites(address, size);
+	const auto tick = Memory::GpuWriteTick(address, size);
+	return tick != 0 && !IsFree(tick) ? tick : 0;
 }
 
 bool GpuWritePending(uint64_t address, uint64_t size) noexcept {
@@ -2283,6 +2553,64 @@ void NoteGpuRead(uint64_t address, uint64_t size) {
 	}
 }
 
+// NPS5_PSM_WRITE_NOTE_ONCE=1 (off): the ranges noted in this tick and encoder, while nothing read page
+// versions of them since (Memory::VersionsReadSince) and no surface changed how it takes buffer writes
+// (MemoryNoteEpoch). A range noted again then would bump the versions of pages already bumped for the same
+// tick, mark the same tick pending over the same pages and flag the same surfaces: a dispatch writing a
+// buffer that others of the same command buffer write too. =2: noted all the same and checked that nothing
+// but the versions moved. NPS5_PSM_RESOLVE_LAPS=1 counts the repeats without the word.
+struct NotedWrite {
+	uint64_t lo = 0, hi = 0, tick = 0, serial = 0, surfaces = 0, note = 0;
+};
+static NotedWrite g_noted[64]; // the owner thread's
+
+// True: the range was noted as it would be now; the caller leaves Memory::MarkGpuWritten and
+// NoteMemoryWritten out.
+static bool WriteNotedAlready(const State& s, uint64_t address, uint64_t size) {
+	const int once = Memory::WriteNoteOnce();
+	if (size == 0 || (once == 0 && !Memory::ResolveLaps())) {
+		return false;
+	}
+	Memory::CountResolve(Memory::ResolveCount::Notes);
+	const NotedWrite now {address, address + size, CurrentTick(), s.encoder_serial, MemoryNoteEpoch(), 0};
+	auto&            e = g_noted[(address >> 8u ^ size * 0x9e3779b97f4a7c15ull >> 58u) % std::size(g_noted)];
+	bool             repeat = e.lo == now.lo && e.hi == now.hi && e.tick == now.tick && e.serial == now.serial &&
+	                    e.surfaces == now.surfaces && e.note != 0;
+	if (repeat && once != 0 && Memory::VersionsReadSince(address, size, e.note)) {
+		Memory::CountResolve(Memory::ResolveCount::NoteResets);
+		repeat = false;
+	}
+	if (!repeat) {
+		e      = now;
+		e.note = once != 0 ? Memory::BeginWriteNote() : 1; // before the notes the caller makes now
+		return false;
+	}
+	Memory::CountResolve(Memory::ResolveCount::NoteRepeats);
+	if (once == 1) {
+		return true;
+	}
+	if (once == 2) {
+		// Noted all the same: the pages must already be pending at this tick, and the surfaces must not change.
+		const uint64_t pending = Memory::GpuWriteTick(address, size);
+		const uint64_t changes = MemoryNoteChanges();
+		Memory::MarkGpuWritten(address, size);
+		NoteMemoryWritten(address, size);
+		Memory::CountResolve(Memory::ResolveCount::NoteShadow);
+		if (pending != now.tick || MemoryNoteChanges() != changes) {
+			Memory::CountResolve(Memory::ResolveCount::NoteWrong);
+			if (static int logged = 0; logged < 8) {
+				logged++;
+				PSM_LOG("write note once: WRONG 0x%llx+0x%llx tick %llu pending %llu surfaces changed %llu",
+				        static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+				        static_cast<unsigned long long>(now.tick), static_cast<unsigned long long>(pending),
+				        static_cast<unsigned long long>(MemoryNoteChanges() - changes));
+			}
+		}
+		return true;
+	}
+	return false; // (counted only)
+}
+
 void NoteGpuWrite(uint64_t address, uint64_t size) {
 	CheckOwner("NoteGpuWrite");
 	auto& s = S();
@@ -2298,8 +2626,17 @@ void NoteGpuWrite(uint64_t address, uint64_t size) {
 			g_hooks[i].wrote(address, size);
 		}
 	}
-	Memory::MarkGpuWritten(address, size);
-	NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
+	if (!WriteNotedAlready(s, address, size)) {
+		static const bool laps = Memory::ResolveLaps();
+		const uint64_t    t0   = laps ? NowNs() : 0;
+		Memory::MarkGpuWritten(address, size);
+		const uint64_t t1 = laps ? NowNs() : 0;
+		NoteMemoryWritten(address, size); // a whole target's memory: its texture follows
+		if (laps) {
+			Memory::CountResolve(Memory::ResolveCount::MarkNs, t1 - t0);
+			Memory::CountResolve(Memory::ResolveCount::SurfacesNs, NowNs() - t1);
+		}
+	}
 	if (s.marks != nullptr && !(s.reads != nullptr && s.collects)) { // (a dispatch's: PlanDispatch)
 		const bool open = s.compute_open && !s.compute_loose; // else the next one
 		s.pending_writes.Add(address, address + size, s.encoder_serial + (open ? 0u : 1u), false, *s.marks);
@@ -2359,8 +2696,11 @@ Stats GetStats() noexcept {
 	r.loose_older      = a.loose_older.load();
 	r.loose_newest     = a.loose_newest.load();
 	r.dispatches_held  = a.dispatches_held.load();
+	r.held_across      = a.held_across.load();
+	for (int i = 0; i < N<HoldNo>(); i++) r.hold_no[i] = a.hold_no[i].load();
 	r.progress_waits   = a.progress_waits.load();
 	r.progress_ns      = a.progress_ns.load();
+	r.run_ons          = a.run_ons.load();
 	for (int i = 0; i < N<VertexWhy>(); i++) r.order_why[i] = a.order_why[i].load();
 	return r;
 }
@@ -2392,6 +2732,9 @@ int FormatStats(char* out, int size) {
 	}
 	if (const auto n = now.progress_waits - old.progress_waits; n != 0) {
 		add(" progress=%llu/%.2fms", static_cast<unsigned long long>(n), static_cast<double>(now.progress_ns - old.progress_ns) / 1e6);
+	}
+	if (const auto n = now.run_ons - old.run_ons; n != 0) {
+		add(" run-on=%llu", static_cast<unsigned long long>(n));
 	}
 	{
 		std::lock_guard lock(s.labels_mutex);
@@ -2427,6 +2770,19 @@ int FormatStats(char* out, int size) {
 	    static_cast<unsigned long long>(now.fills_held - old.fills_held));
 	if (const auto n = now.dispatches_held - old.dispatches_held; n != 0) {
 		add(" held-cs %llu", static_cast<unsigned long long>(n));
+	}
+	if (S().hold) {
+		static constexpr const char* no_names[] = {"plan", "full", "unknown", "indirect", "timed", "pointers", "tick", "busy"};
+		static_assert(std::size(no_names) == N<HoldNo>());
+		text += " | hold-no";
+		for (int i = 0; i < N<HoldNo>(); i++) {
+			if (const auto n = now.hold_no[i] - old.hold_no[i]; n != 0) {
+				add(" %s=%llu", no_names[i], static_cast<unsigned long long>(n));
+			}
+		}
+		if (const auto n = now.held_across - old.held_across; n != 0) {
+			add(" across=%llu", static_cast<unsigned long long>(n));
+		}
 	}
 	add(" label %llu wd-cpu %llu", static_cast<unsigned long long>(now.label_fills - old.label_fills),
 	    static_cast<unsigned long long>(now.writes_cpu - old.writes_cpu));

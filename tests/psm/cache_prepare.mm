@@ -8,6 +8,8 @@
 #include "graphics/psm/psm_shader.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -36,7 +38,14 @@ bool Denied(uint64_t) noexcept {
 
 using namespace Libs::Graphics::Psm;
 
+static std::atomic<uint64_t> g_kernel_ns {0};
+
 static bool Kernel(const ShaderModule& m) {
+	const auto begin = std::chrono::steady_clock::now();
+	struct Count {
+		std::chrono::steady_clock::time_point begin;
+		~Count() { g_kernel_ns += static_cast<uint64_t>((std::chrono::steady_clock::now() - begin).count()); }
+	} count {begin};
 	auto*          d               = [MTLComputePipelineDescriptor new];
 	const uint64_t threads         = uint64_t {m.refl.workgroup[0]} * m.refl.workgroup[1] * m.refl.workgroup[2];
 	d.computeFunction              = m.function;
@@ -126,6 +135,10 @@ int main(int argc, char** argv) {
 		Cache::Close();
 		const auto c = Cache::GetCounters();
 		std::printf("prepared %llu of %llu (%llu known)\n", c.prepared, c.to_prepare, c.known);
+		const auto sc = GetShaderCounters();
+		const auto pc = GetPipelineCounters();
+		std::printf("thread time: MSL %.1f s, Metal libraries %.1f s, render pipelines %.1f s, kernels %.1f s\n", sc.convert_ns / 1e9, sc.library_ns / 1e9,
+		            pc.compile_ns / 1e9, g_kernel_ns.load() / 1e9);
 		std::fflush(stdout);
 		_exit(c.prepared == c.to_prepare ? 0 : 1);
 	}

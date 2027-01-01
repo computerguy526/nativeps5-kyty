@@ -58,13 +58,13 @@ PSM_TEST(the_most_needed_first_and_in_order) {
 	(void)pool.Submit(Need::Now, [&] { gate.Wait(); });
 	PSM_CHECK(gate.Inside(1));
 	const std::pair<Need, char> jobs[] {{Need::Later, 'x'}, {Need::Ahead, 'a'}, {Need::Soon, 's'}, {Need::Later, 'y'},
-	                                    {Need::Now, 'n'},   {Need::Ahead, 'b'}, {Need::Now, 'm'}};
+	                                    {Need::Spare, 'r'}, {Need::Now, 'n'},   {Need::Ahead, 'b'}, {Need::Now, 'm'}};
 	for (const auto& job: jobs) {
 		(void)pool.Submit(job.first, [&log, name = job.second] { log.Add(name); });
 	}
 	gate.Open();
-	PSM_CHECK(log.Has(7));
-	PSM_CHECK(log.text == "nmsabxy");
+	PSM_CHECK(log.Has(8));
+	PSM_CHECK(log.text == "nmsabrxy");
 }
 
 // Builds for later fill all threads but one, so that what the game asks for starts at once.
@@ -196,6 +196,31 @@ PSM_TEST(threads_by_default) {
 	PSM_CHECK(DefaultThreads() >= 2 && DefaultThreads() <= 12);
 }
 
+// The cores this Mac has on; the count of a prepare itself is tested in psm_prepare_tune_test.
+PSM_TEST(active_cores) {
+	PSM_CHECK(ActiveCores() >= 1);
+}
+
+// Boost(n) runs n at once, also fewer than the pool's own count, and can be lowered while it runs.
+PSM_TEST(boost_limits_what_runs_at_once) {
+	Pool                  pool(4);
+	std::atomic<int>      now {0}, most {0}, done {0};
+	const auto            job = [&] {
+        const int n = ++now;
+        for (int m = most.load(); n > m && !most.compare_exchange_weak(m, n);) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        --now;
+        ++done;
+	};
+	pool.Boost(2);
+	for (int i = 0; i < 20; i++) pool.Submit(Need::Spare, job);
+	for (int i = 0; i < 400 && done.load() < 20; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(done.load() == 20);
+	PSM_CHECK(most.load() == 2);
+	pool.Boost(0);
+	pool.Stop();
+}
+
 PSM_TEST(waits_add_up_once) {
 	auto&      waits  = TheWaits();
 	const auto before = waits.TotalNs();
@@ -238,6 +263,59 @@ PSM_TEST(the_card_shows_while_the_game_waits) {
 		for (int i = 0; i < 30; i++) shown += rule.Tick(total += 40 * Ms) ? 1 : 0;
 		PSM_CHECK(shown >= 20);
 	}
+}
+
+// DRR load stall: while the memory controller pauses background builds, a job the first draw waits for (first) is never held
+// at 0, not even behind a background head; background jobs stay held. Full level: nothing changes.
+PSM_TEST(first_draw_jobs_run_while_the_memory_is_paused) {
+	Pool pool(4);
+	pool.SetMemLevel(Libs::Graphics::Psm::MemCap::Level::Pause);
+	std::atomic<int> background {0}, first {0};
+	Gate             gate;
+	// a background head (Ahead without a boost, then Later) in front of the first-draw jobs
+	(void)pool.Submit(Need::Ahead, [&] { background++; });
+	(void)pool.Submit(Need::Later, [&] { background++; });
+	auto a = pool.Submit(Need::Later, [&] { first++; gate.Wait(); }, true);
+	PSM_CHECK(gate.Inside(1));
+	PSM_CHECK(a != nullptr && first.load() == 1 && background.load() == 0);
+	// one at a time (the pause cap for a needed job is 1): the next first job waits for the first
+	std::atomic<int> second {0};
+	(void)pool.Submit(Need::Later, [&] { second++; }, true);
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+	PSM_CHECK(second.load() == 0 && background.load() == 0);
+	gate.Open();
+	for (int i = 0; i < 500 && second.load() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(second.load() == 1 && background.load() == 0);
+	// memory back: the background goes on
+	pool.SetMemLevel(Libs::Graphics::Psm::MemCap::Level::Full);
+	for (int i = 0; i < 500 && background.load() < 2; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	PSM_CHECK(background.load() == 2);
+}
+
+PSM_TEST(first_draw_jobs_keep_their_place_when_memory_is_full) {
+	Gate gate;
+	Log  log;
+	Pool pool(1);
+	(void)pool.Submit(Need::Now, [&] { gate.Wait(); });
+	PSM_CHECK(gate.Inside(1));
+	(void)pool.Submit(Need::Ahead, [&] { log.Add('a'); });
+	(void)pool.Submit(Need::Ahead, [&] { log.Add('f'); }, true);
+	gate.Open();
+	PSM_CHECK(log.Has(2));
+	PSM_CHECK(log.text == "af"); // (by need and submit order, as without the flag)
+}
+
+PSM_TEST(build_qos_word) {
+	namespace BQ = Libs::Graphics::Psm::Jobs::BuildQos;
+	PSM_CHECK(BQ::Parse("1"));
+	PSM_CHECK(!BQ::Parse("0") && !BQ::Parse("") && !BQ::Parse(nullptr) && !BQ::Parse("2"));
+	// negative control: without the word background builds stay at UTILITY unless boosted
+	PSM_CHECK(!BQ::Want(true, false, false));
+	PSM_CHECK(BQ::Want(true, true, false));
+	PSM_CHECK(BQ::Want(false, false, false));
+	// with the word every build is USER_INITIATED
+	PSM_CHECK(BQ::Want(true, false, true));
+	PSM_CHECK(BQ::Want(false, false, true));
 }
 
 PSM_TEST_MAIN()

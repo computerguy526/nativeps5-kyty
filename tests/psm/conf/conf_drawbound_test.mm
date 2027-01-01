@@ -11,6 +11,7 @@ using namespace Conf;
 static const bool g_env = [] {
 	setenv("NPS5_PSM_CLAMP_DRAWS", "1", 0);
 	setenv("NPS5_PSM_NATIVE_MESH_INDIRECT", "3", 0);
+	setenv("NPS5_PSM_MESH_SAFE", "1", 0); // (that mode is 0 without it)
 	return true;
 }();
 

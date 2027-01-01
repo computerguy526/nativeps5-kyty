@@ -61,6 +61,11 @@ private:
 	void                   WriteF16(const Decoder::Operand& operand, IR::F32 value);
 	IR::U32                ReadU32(const Decoder::Operand& operand);
 	std::array<IR::U32, 2> ReadU32Pair(const Decoder::Operand& operand);
+	// An F64 operand's bit pattern as (low, high) words with its source modifiers (abs, neg) applied: ReadOperand(F64) before
+	// the bitcast to a double.
+	std::array<IR::U32, 2> ReadF64Pair(const Decoder::Operand& operand);
+	// KYTY_F64_INT_COMPARE: an F64 compare opcode (or V_CMP_O/U_F64: ordered_kind) on the operands' integer halves.
+	IR::U1 F64IntCompareOf(const Decoder::Instruction& inst, int kind);
 	IR::U64                ReadU64(const Decoder::Operand& operand);
 	IR::F32 ReadF16LaneAsF32(const Decoder::Operand& operand, bool high_lane);
 	IR::F32 ReadF16AsF32(const Decoder::Operand& operand);
@@ -337,6 +342,7 @@ private:
 	void        S_KYTY_CALL_STATE(const Decoder::Instruction& inst);
 	void        EmitCallPartition(const Decoder::Instruction& inst);
 	void        EmitCallSplitAddress(const Decoder::Instruction& inst);
+	void        EmitCallTargetSlot(const Decoder::Instruction& inst);
 	IR::Value   CallStateAddress(IR::Value base, IR::U32 dword);
 	IR::U32     ReadCallStateCode(uint16_t code);
 	void        WriteCallStateCode(uint16_t code, IR::U32 value);

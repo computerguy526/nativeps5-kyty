@@ -1,10 +1,13 @@
 // psm (diagnosis): pictures of every render pass of chosen frames (psm_dump.h).
 
+#include "graphics/dump_io.h"
 #include "graphics/psm/psm_dump.h"
+#include "graphics/psm/psm_capture.h"
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_compute.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dump_times.h"
 #include "graphics/psm/psm_sync.h"
 
 #include <algorithm>
@@ -15,6 +18,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#import <QuartzCore/QuartzCore.h>
 
 namespace Libs::Graphics::Psm {
 
@@ -61,6 +66,23 @@ NSString* const g_source =
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
      "  d[i.y * n.x + i.x] = as_type<float4>(t.read(uint3(min(i * s / n, s - 1), z))); }\n"
+     // Compressed formats: sampled, nearest.
+     "kernel void dump_s(texture2d<float> t [[texture(0)]], device float4* d [[buffer(0)]],\n"
+     "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
+     "  constexpr sampler s(filter::nearest, address::clamp_to_edge);\n"
+     "  d[i.y * n.x + i.x] = t.sample(s, (float2(i) + 0.5f) / float2(n)); }\n"
+     // NPS5_PSM_DUMP_COUNT: every texel of a level: NaN, infinite, |v| >= 65000 (fp16's end), the largest |v| (as bits).
+     "static void count4(float4 v, device atomic_uint* c) {\n"
+     "  for (int k = 0; k < 4; k++) {\n"
+     "    const uint b = as_type<uint>(v[k]);\n"
+     "    if ((b & 0x7f800000u) == 0x7f800000u) { atomic_fetch_add_explicit(c + ((b & 0x7fffffu) != 0u ? 0 : 1), 1u, memory_order_relaxed); continue; }\n"
+     "    const uint a = b & 0x7fffffffu;\n"
+     "    if (as_type<float>(a) >= 65000.0f) atomic_fetch_add_explicit(c + 2, 1u, memory_order_relaxed);\n"
+     "    atomic_fetch_max_explicit(c + 3, a, memory_order_relaxed); } }\n"
+     "kernel void count_f(texture2d<float> t [[texture(0)]], device atomic_uint* c [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {\n"
+     "  if (i.x < t.get_width() && i.y < t.get_height()) count4(t.read(i), c); }\n"
+     "kernel void count_z(depth2d<float> t [[texture(0)]], device atomic_uint* c [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {\n"
+     "  if (i.x < t.get_width() && i.y < t.get_height()) count4(float4(t.read(i), 0.0f, 0.0f, 0.0f), c); }\n"
      "kernel void dump_z(depth2d<float> t [[texture(0)]], device float4* d [[buffer(0)]],\n"
      "                   uint2 i [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {\n"
      "  uint2 s = uint2(t.get_width(), t.get_height());\n"
@@ -134,11 +156,7 @@ void WriteBmp(const std::string& path, const std::vector<float>& values, bool de
 	std::memcpy(header + 18, &width, 4);
 	std::memcpy(header + 22, &height, 4);
 	std::memcpy(header + 26, &planes, 4);
-	if (FILE* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
-		std::fwrite(header, 1, sizeof(header), f);
-		std::fwrite(pixels.data(), 1, pixels.size(), f);
-		std::fclose(f);
-	}
+	DumpIo::WriteFile(path, {{header, sizeof(header)}, {pixels.data(), pixels.size()}}); // folder made, a failure reported
 }
 
 } // namespace
@@ -172,7 +190,63 @@ id<MTLTexture> DumpView(id<MTLTexture> texture, uint32_t level, uint32_t slice) 
 namespace {
 
 // A picture of one level and slice, encoded at the command buffer's end (no encoder is open).
+DumpCount g_last_count;
+
+uint64_t g_armed = UINT64_MAX; // DumpArmFrame: the presents so far when it was asked for
+
+bool Armed() {
+	return g_armed != UINT64_MAX && GetCounters().presents.load(std::memory_order_relaxed) == g_armed;
+}
+
+bool CountMode() {
+	return EnvBool("NPS5_PSM_DUMP_COUNT", false); // (read each time: a dumped frame only)
+}
+
+// NPS5_PSM_DUMP_COUNT=1: a "count" line instead of a picture: every texel of the level, all of its size.
+void Count(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, uint32_t slice, const char* name) {
+	const auto     format = texture.pixelFormat;
+	const bool     depth  = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
+	                   format == MTLPixelFormatDepth32Float_Stencil8;
+	id<MTLTexture> view   = DumpView(texture, level, slice);
+	if (view == nil || IsUint(format) || view.textureType == MTLTextureType3D ||
+	    (format >= MTLPixelFormatBC1_RGBA && format <= MTLPixelFormatASTC_12x12_HDR)) {
+		return;
+	}
+	const char* function = depth ? "count_z" : "count_f";
+	auto        pipeline = Compute::BuiltinPipeline(function, g_source, @(function));
+	if (pipeline == nil) {
+		return;
+	}
+	id<MTLBuffer> counts = [Device() newBufferWithLength:16 options:MTLResourceStorageModeShared];
+	std::memset(counts.contents, 0, 16);
+	id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+	Sync::OnComputeEncoderBegin(encoder);
+	[encoder setComputePipelineState:pipeline];
+	[encoder setTexture:view atIndex:0];
+	[encoder setBuffer:counts offset:0 atIndex:0];
+	[encoder dispatchThreads:MTLSizeMake(view.width, view.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	Sync::OnComputeEncoderEnd(encoder);
+	[encoder endEncoding];
+	const std::string line  = name;
+	const auto        w     = view.width, h = view.height;
+	[cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+		const auto* c   = static_cast<const uint32_t*>(counts.contents);
+		float       big = 0.0f;
+		std::memcpy(&big, &c[3], 4);
+		g_last_count = {c[0], c[1], c[2], big};
+		PSM_LOG("count %s: fmt %lu %lux%lu nan %u inf %u huge %u max %g", line.c_str(), static_cast<unsigned long>(format),
+		        static_cast<unsigned long>(w), static_cast<unsigned long>(h), c[0], c[1], c[2], static_cast<double>(big));
+	}];
+}
+
 void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, uint32_t slice, const char* name) {
+	if (CountMode()) {
+		Count(cb, texture, level, slice, name);
+		return;
+	}
+	if (Armed()) {
+		Count(cb, texture, level, slice, name);
+	}
 	const auto format      = texture.pixelFormat;
 	const bool depth       = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
 	                   format == MTLPixelFormatDepth32Float_Stencil8;
@@ -183,9 +257,14 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 		return;
 	}
 	const bool  volume   = view.textureType == MTLTextureType3D;
+	const bool  packed   = format >= MTLPixelFormatBC1_RGBA && format <= MTLPixelFormatASTC_12x12_HDR; // compressed blocks
 	const char* function = depth         ? "dump_z"
 	                       : uint_format ? (volume ? "dump_u3" : "dump_u")
+	                       : packed      ? (volume ? "" : "dump_s")
 	                                     : (volume ? "dump_f3" : "dump_f");
+	if (*function == 0) {
+		return;
+	}
 	auto        pipeline = Compute::BuiltinPipeline(function, g_source, @(function));
 	if (pipeline == nil) {
 		return;
@@ -215,20 +294,14 @@ void Picture(id<MTLCommandBuffer> cb, id<MTLTexture> texture, uint32_t level, ui
 					pairs[i * 2 + 0] = words[i * 4 + 0];
 					pairs[i * 2 + 1] = words[i * 4 + 1];
 				}
-				if (FILE* f = std::fopen((path + ".u32").c_str(), "wb"); f != nullptr) {
-					std::fwrite(pairs.data(), 4, pairs.size(), f);
-					std::fclose(f);
-				}
+				DumpIo::WriteFile(path + ".u32", pairs.data(), pairs.size() * 4);
 			}
 		} else {
 			std::memcpy(values.data(), out.contents, values.size() * sizeof(float));
 			if (one) {
 				std::vector<float> first(size_t {W} * H);
 				for (size_t i = 0; i < first.size(); i++) first[i] = values[i * 4];
-				if (FILE* f = std::fopen((path + ".f32").c_str(), "wb"); f != nullptr) {
-					std::fwrite(first.data(), 4, first.size(), f);
-					std::fclose(f);
-				}
+				DumpIo::WriteFile(path + ".f32", first.data(), first.size() * 4);
 			}
 		}
 		float  lo = 1e30f, hi = -1e30f;
@@ -254,8 +327,66 @@ bool ImageBudget() {
 
 } // namespace
 
+bool DumpArmed() {
+	return Armed();
+}
+
+void DumpReadImage(id<MTLTexture> view, uint64_t kernel, uint32_t slot) {
+	static std::unordered_map<const void*, uint64_t> seen; // texture -> armed present + 1
+	if (!Armed() || view == nil || view.sampleCount > 1) return;
+	const void* key = (__bridge const void*)(view.parentTexture != nil ? view.parentTexture : view);
+	if (seen.size() > 4096) seen.clear();
+	if (auto& at = seen[key]; at == g_armed + 1) {
+		return;
+	} else {
+		at = g_armed + 1;
+	}
+	EndEncoders();
+	const auto levels = static_cast<uint32_t>(view.mipmapLevelCount);
+	for (const uint32_t level: {0u, levels / 2u, levels - 1u}) {
+		if (level != 0 && (level == levels / 2u ? levels < 3 : levels < 2)) continue;
+		if (DumpView(view, level, 0) == nil) continue;
+		char name[80];
+		std::snprintf(name, sizeof(name), "/p%llu_r_%016llx_i%u_m%u", static_cast<unsigned long long>(g_armed),
+		              static_cast<unsigned long long>(kernel), slot, level);
+		PSM_LOG("dumpread %s: fmt %lu %lux%lu levels %u tex %p", name, static_cast<unsigned long>(view.pixelFormat),
+		        static_cast<unsigned long>(view.width), static_cast<unsigned long>(view.height), levels, key);
+		Picture(CommandBuffer(), view, level, 0, name);
+	}
+}
+
+void DumpArmFrame() {
+	g_armed  = GetCounters().presents.load(std::memory_order_relaxed);
+	g_images = 0;
+}
+
 bool DumpBusy() {
-	static const auto frames = List("NPS5_PSM_DUMP_BUSY");
+	if (g_armed != UINT64_MAX) [[unlikely]] {
+		if (Armed()) return true;
+		g_armed = UINT64_MAX;
+	}
+	static const auto frames = List("NPS5_PSM_DUMP_BUSY"), at = List("NPS5_PSM_DUMP_FRAME");
+	static const bool timed = std::getenv("NPS5_PSM_DUMP_FRAME_S") != nullptr;
+	if (!at.empty() || timed) {
+		static DumpTimes times = [] {
+			DumpTimes list;
+			list.Init(std::getenv("NPS5_PSM_DUMP_FRAME_S"), static_cast<int>(std::clamp<int64_t>(EnvInt("NPS5_PSM_DUMP_FRAME_BURST", 2), 1, 64)), 1);
+			return list;
+		}();
+		static uint64_t last = UINT64_MAX;
+		static bool     now  = false;
+		if (const auto present = GetCounters().presents.load(std::memory_order_relaxed); present != last) {
+			last = present;
+			now  = at.contains(present) || (timed && times.Due(present, CACurrentMediaTime()));
+			if (now) {
+				PSM_LOG("dump: the frame after present %llu", static_cast<unsigned long long>(present));
+				g_images = 0;
+			}
+		}
+		if (now) {
+			return true;
+		}
+	}
 	if (frames.empty()) {
 		return false;
 	}
@@ -281,7 +412,7 @@ bool DumpBusy() {
 }
 
 void DumpDrawImage(id<MTLTexture> texture) {
-	if (!g_pass.active || texture == nil || texture.width < 400 || !ImageBudget()) {
+	if (!g_pass.active || texture == nil || (texture.width < 400 && !CountMode() && !Armed()) || !ImageBudget()) {
 		return;
 	}
 	for (const auto& at: g_pass.attachments) {
@@ -294,7 +425,7 @@ void DumpDrawImage(id<MTLTexture> texture) {
 }
 
 void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
-	if (texture == nil || texture.width < 400 || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
+	if (texture == nil || (texture.width < 400 && !CountMode() && !Armed()) || !ImageBudget() || DumpView(texture, 0, 0) == nil) {
 		return;
 	}
 	g_images++;
@@ -309,11 +440,57 @@ void DumpKernelImage(id<MTLTexture> texture, uint64_t kernel) {
 	Picture(CommandBuffer(), texture, 0, 0, name);
 }
 
+namespace {
+std::vector<std::pair<id<MTLTexture>, std::string>> g_texture_queue;
+} // namespace
+
+void QueueTextureDump(id<MTLTexture> texture, const char* name) {
+	static const int64_t most = EnvInt("NPS5_PSM_DUMP_TEXTURES", 0);
+	if (texture == nil || static_cast<int64_t>(g_texture_queue.size()) >= most) {
+		return;
+	}
+	for (const auto& [t, n]: g_texture_queue) {
+		if (t == texture) {
+			return;
+		}
+	}
+	g_texture_queue.emplace_back(texture, name);
+}
+
+void DumpTextureQueue() {
+	static int64_t frames = 0;
+	if (g_texture_queue.empty()) {
+		return;
+	}
+	if (frames++ == 0) { // the first dumped frame's textures only
+		for (const auto& [t, n]: g_texture_queue) {
+			PSM_LOG("dumptexture %s: %lux%lu pf %lu levels %lu", n.c_str(), static_cast<unsigned long>(t.width),
+			        static_cast<unsigned long>(t.height), static_cast<unsigned long>(t.pixelFormat),
+			        static_cast<unsigned long>(t.mipmapLevelCount));
+			DumpTexture(t, n.c_str());
+		}
+	}
+	g_texture_queue.clear();
+}
+
+DumpCount LastDumpCount() {
+	return g_last_count;
+}
+
+void DumpTexture(id<MTLTexture> texture, const char* name) {
+	if (texture == nil || DumpView(texture, 0, 0) == nil) {
+		return;
+	}
+	EndEncoders();
+	Picture(CommandBuffer(), texture, 0, 0, (std::string("/") + name).c_str());
+}
+
 void DumpPassBegin(MTLRenderPassDescriptor* descriptor) {
 	g_pass.active      = false;
 	const bool busy    = DumpBusy();
 	const auto present = GetCounters().presents.load(std::memory_order_relaxed);
-	if (!busy && !Frames().contains(present)) {
+	static const bool no_pictures = EnvBool("NPS5_PSM_DUMP_NO_PASSES", false); // the lines (and textures) only
+	if ((!busy && !Frames().contains(present)) || no_pictures) {
 		return;
 	}
 	if (present != g_last_present) {
@@ -370,7 +547,7 @@ void DumpPassEnd(id<MTLCommandBuffer> cb) {
 				}
 				seen = now;
 			}
-			if (at.texture.sampleCount > 1 || at.texture.width < 200 || at.texture.height < 100) {
+			if (at.texture.sampleCount > 1 || ((at.texture.width < 200 || at.texture.height < 100) && !CountMode() && !Armed())) {
 				continue;
 			}
 			char name[64];

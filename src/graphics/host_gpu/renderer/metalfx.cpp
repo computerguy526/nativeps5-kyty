@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/guestAddress.h"
+#include "graphics/dump_io.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/astroTileGrid.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -138,7 +139,7 @@ struct DepthPair {
 
 // 2936e5eca99d75e7: the pass in 01.019 (ASTROHYBRID_DLSS).
 // Pass profiles: pixel shader hash + constant layout (the shape is checked against the draw).
-//   V1019 (2936e5eca99d75e7, ASTROHYBRID_DLSS): jitter UV dwords 0-3, out 4-5, in 6-7, frame 11,
+//   V1019 (2936e5eca99d75e7, ASTROHYBRID_DLSS): jitter UV dwords 0-3, out 4-5, in 6-7, camera cut 10, frame 11,
 //     motion used 13; images motion, colour; depth = the attachment drawn with the motion target.
 //   V1007 (5a34b303576ee324): out 0-1, in 2-3, in-1 4-5, 6 == 1 "copy, no history" (camera cut),
 //     frame 7, motion valid 9; images motion (.xy UV, previous = uv - mv), colour (.w = linear view
@@ -1361,10 +1362,7 @@ void FindLog(const char* kind, const PreparedBindings& bindings, TextureCache& c
 				const char* dir = std::getenv("KYTY_DUMP_DIR");
 				const auto path = fmt::format("{}/mfxcb_{}_{}_{:x}.bin", dir != nullptr ? dir : ".",
 				                              call, index, source.address);
-				if (auto* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
-					std::fwrite(Guest::Ptr<const uint8_t>(source.address), 1, source.size, file);
-					std::fclose(file);
-				}
+				Libs::Graphics::DumpIo::WriteFile(path, Guest::Ptr<const uint8_t>(source.address), source.size);
 			}
 			index++;
 		}
@@ -1559,12 +1557,8 @@ void ResAudit(const char* kind, const PreparedBindings& bindings, TextureCache& 
 					while (n < 0x20000 && words[n] != 0xbf810000u) {
 						n++;
 					}
-					if (auto* file = std::fopen(
-					        fmt::format("{}/resaudit_{:016x}_code.bin", dir, hash).c_str(), "wb");
-					    file != nullptr) {
-						std::fwrite(words, 4, n + 1, file);
-						std::fclose(file);
-					}
+					Libs::Graphics::DumpIo::WriteFile(fmt::format("{}/resaudit_{:016x}_code.bin", dir, hash), words,
+					                                  size_t {n + 1} * 4);
 				}
 				if (call < 2 || call == 2000 || call == 2001 || call == 8000 || call == 8001 ||
 				    call == 20000 || call == 20001) {
@@ -1573,16 +1567,9 @@ void ResAudit(const char* kind, const PreparedBindings& bindings, TextureCache& 
 					for (const auto& source: bindings.buffer_sources) {
 						list += fmt::format(" {:x}:{}", source.address, source.size);
 						if (source.address != 0 && source.size >= 4 && source.size <= (4u << 20u)) {
-							if (auto* file =
-							        std::fopen(fmt::format("{}/resaudit_{:016x}_{}_{}_{:x}.bin",
-							                               dir, hash, call, index, source.address)
-							                       .c_str(),
-							                   "wb");
-							    file != nullptr) {
-								std::fwrite(Guest::Ptr<const uint8_t>(source.address), 1,
-								            source.size, file);
-								std::fclose(file);
-							}
+							Libs::Graphics::DumpIo::WriteFile(
+							    fmt::format("{}/resaudit_{:016x}_{}_{}_{:x}.bin", dir, hash, call, index, source.address),
+							    Guest::Ptr<const uint8_t>(source.address), source.size);
 						}
 						index++;
 					}
@@ -2884,6 +2871,7 @@ bool RenderExecutor::TryMetalFxUpscale(CommandBuffer& buffer, PreparedBindings& 
 		p.out_h  = cb[5];
 		p.in_w   = cb[6];
 		p.in_h   = cb[7];
+		p.cut    = cb[10] == 1; // "copy, no history", as V1007's word 6
 		p.frame  = cb[11];
 		mv_valid = cb[13] != 0;
 	}

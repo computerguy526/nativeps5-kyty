@@ -412,6 +412,90 @@ PSM_TEST(a_swapped_export_follows_the_shader_mask) {
 	PSM_CHECK(MappingOf(PixelOf(f, 0), 0) == Prospero::ColorMappingBgra);
 }
 
+namespace {
+
+// PixelList({37}) whose pixel stage writes two targets only; the number of its permutation.
+uint32_t TwoTargets(PipelineList::File& f) {
+	auto info = InfoOf(f.shaders[1]);
+	for (uint32_t i = 2; i < 8; i++) info.target_output_mode[i] = 0;
+	f.shaders[1].input_info = Bytes(info);
+	BuildStageStaticKey(info, f.shaders[1].static_state);
+	return f.pipelines[0].stages[1].permutation;
+}
+
+// What a session calls that stage with these forms and this push data.
+uint64_t SessionKey(const PipelineList::File& f, uint32_t permutation, bool swap0, int mode1, uint32_t push, std::vector<uint32_t>* state_out = nullptr) {
+	const auto& s    = f.shaders[f.permutations[permutation].shader];
+	auto        info = InfoOf(s);
+	if (swap0) info.target_export_mapping[0] = Prospero::ColorMappingBgra;
+	if (mode1 != 0) info.target_output_mode[1] = static_cast<uint8_t>(mode1);
+	std::vector<uint32_t> state;
+	BuildStageStaticKey(info, state);
+	if (state_out != nullptr) *state_out = state;
+	return GuestShader(s.stage, s.hash, s.user_data_count, s.code_size, s.wave_size, s.user_data_base, push, state, f.permutations[permutation].specialization);
+}
+
+} // namespace
+
+// A session drew a listed pixel stage to targets of another channel order in a pipeline no list has: its form is
+// found from the session's key alone, and joins the list (cache_tool harvest).
+PSM_TEST(a_pixel_stage_for_other_targets_is_found_by_its_key) {
+	auto       f     = PixelList({37});
+	const auto pixel = TwoTargets(f);
+	const auto own   = f.permutations[pixel].push_data_cursor;
+	const auto shaders = f.shaders.size(), permutations = f.permutations.size();
+	std::vector<uint32_t> state;
+	const auto            guest = SessionKey(f, pixel, true, 0, own, &state);
+	const auto            added = AddPixelForm(f, pixel, guest);
+	PSM_EQ(added, uint32_t(permutations));
+	PSM_EQ(f.shaders.size(), shaders + 1);
+	PSM_EQ(f.permutations.size(), permutations + 1);
+	const auto& twin = f.shaders[f.permutations[added].shader];
+	PSM_CHECK(twin.static_state == state);
+	PSM_CHECK(MappingOf(twin, 0) == Prospero::ColorMappingBgra);
+	PSM_CHECK(MappingOf(twin, 1).IsIdentity());
+	PSM_EQ(twin.hash, f.shaders[1].hash);
+	PSM_EQ(f.permutations[added].push_data_cursor, own);
+	PSM_CHECK(MappingOf(f.shaders[1], 0).IsIdentity()); // the list's own stays
+	// What the converter makes of the new permutation is the session's name for it.
+	const auto& p = f.permutations[added];
+	PSM_EQ(GuestShader(twin.stage, twin.hash, twin.user_data_count, twin.code_size, twin.wave_size, twin.user_data_base, p.push_data_cursor,
+	                   twin.static_state, p.specialization),
+	       guest);
+}
+
+// Integers in one target, and other push data, at once.
+PSM_TEST(a_pixel_form_with_integers_and_other_push_data) {
+	auto       f     = PixelList({37});
+	const auto pixel = TwoTargets(f);
+	const auto own   = f.permutations[pixel].push_data_cursor;
+	const auto guest = SessionKey(f, pixel, true, 7, own + 3);
+	const auto added = AddPixelForm(f, pixel, guest);
+	PSM_CHECK(added != UINT32_MAX);
+	const auto& twin = f.shaders[f.permutations[added].shader];
+	PSM_EQ(int(InfoOf(twin).target_output_mode[1]), 7);
+	PSM_CHECK(MappingOf(twin, 0) == Prospero::ColorMappingBgra);
+	PSM_EQ(f.permutations[added].push_data_cursor, own + 3);
+	PSM_EQ(AddPixelForm(f, pixel, SessionKey(f, pixel, false, 10, own + 50), 40), UINT32_MAX); // push data past the limit
+}
+
+// Negative controls: another key, the list's own form, a vertex stage, a key of another layout: nothing is added.
+PSM_TEST(a_key_no_pixel_form_makes_adds_nothing) {
+	auto       f     = PixelList({37});
+	const auto pixel = TwoTargets(f);
+	const auto own   = f.permutations[pixel].push_data_cursor;
+	const auto shaders = f.shaders.size(), permutations = f.permutations.size();
+	PSM_EQ(AddPixelForm(f, pixel, SessionKey(f, pixel, true, 0, own) ^ 1u), UINT32_MAX);
+	PSM_EQ(AddPixelForm(f, pixel, SessionKey(f, pixel, false, 0, own)), UINT32_MAX); // (the list has it: not a new form)
+	PSM_EQ(AddPixelForm(f, f.pipelines[0].stages[0].permutation, SessionKey(f, pixel, true, 0, own)), UINT32_MAX);
+	PSM_EQ(AddPixelForm(f, uint32_t(permutations) + 7, 1), UINT32_MAX);
+	const auto guest = SessionKey(f, pixel, true, 0, own);
+	f.shaders[1].static_state.push_back(1); // its key is not what its inputs make
+	PSM_EQ(AddPixelForm(f, pixel, guest), UINT32_MAX);
+	PSM_EQ(f.shaders.size(), shaders);
+	PSM_EQ(f.permutations.size(), permutations);
+}
+
 // Metal refuses a pipeline whose pixel stage writes floats to an integer target.
 PSM_TEST(integer_targets_take_integer_outputs) {
 	for (const auto& [vk, mode]: {std::pair {98u, 7}, {99u, 10}, {101u, 7}, {107u, 7}, {108u, 10}, {100u, 9}, {109u, 9}}) {
@@ -558,6 +642,60 @@ PSM_TEST(learned_passes_hold_for_all_pipelines) {
 	PSM_EQ(AddMergedPasses(r, listed), size_t {0}); // once
 	Records none;
 	PSM_EQ(AddMergedPasses(none, 5), size_t {0});
+}
+
+// Pixel stages with the mip statistics: what one session drew with one of them goes for all of that stage's pipelines.
+PSM_TEST(a_pixel_stage_that_counts_has_all_pipelines_of_the_plain_one) {
+	const ShaderRecord vs[] {{1, 1, 1}, {2, 2, 1}}, ps {3, 3, 2}, other {4, 4, 2}, cs {5, 5, 4};
+	Records            r;
+	for (const auto& s: {vs[0], vs[1], ps, other, cs}) (void)r.Add(s);
+	PipelineKey key {}, larger {};
+	key.color_format[0]     = 115;
+	key.depth_format        = 252;
+	key.blend[0].write_mask = 15;
+	key.fragment_key        = 1;
+	larger                  = key;
+	larger.color_format[1]  = 70;
+	const auto add = [&](const ShaderRecord& v, const ShaderRecord* p, const PipelineKey& k) {
+		const PipelineRecord record {v.Key(), p != nullptr ? p->Key() : 0, EncodeState(k)};
+		(void)r.Add(record);
+		return record;
+	};
+	(void)add(vs[0], &ps, key);
+	const auto b = add(vs[1], &ps, key);
+	(void)add(vs[0], &other, key);
+	(void)add(vs[0], nullptr, key);
+	r.usage[b.Key()].levels = {"sky"};
+	const auto listed = r.pipelines.size(), stages = r.shaders.size();
+	Records    same = r;
+	PSM_EQ(AddCounting(same, stages, CountingStages::All), size_t {0}); // nobody counted
+	PSM_EQ(same.pipelines.size(), listed);
+	// A session: in a pass with more targets, counting.
+	auto counting = ps;
+	counting.guest ^= CountingTwin;
+	(void)r.Add(counting);
+	const auto seen = add(vs[0], &counting, larger);
+	Records    off  = r;
+	PSM_EQ(AddMergedPasses(r, listed), size_t {4}); // the list's four of that set: learned from it all the same
+	PSM_EQ(AddCounting(r, stages, CountingStages::Seen), size_t {3}); // both vertex stages x both sets of targets, one of which was seen
+	for (const auto& v: vs) {
+		for (const auto* k: {&key, &larger}) {
+			const PipelineRecord record {v.Key(), counting.Key(), EncodeState(*k)};
+			PSM_CHECK(r.pipeline_index.contains(record.Key()));
+		}
+	}
+	const PipelineRecord like_b {vs[1].Key(), counting.Key(), EncodeState(key)};
+	PSM_CHECK(r.usage[like_b.Key()].levels == std::vector<std::string> {"sky"});
+	PSM_EQ(AddCounting(r, stages, CountingStages::Seen), size_t {0}); // once
+	// A level nobody played yet may ask for any pixel stage's: the other one's two sets.
+	PSM_EQ(AddCounting(r, stages, CountingStages::All), size_t {2});
+	PSM_EQ(AddCounting(r, stages, CountingStages::All), size_t {0});
+	// Without the statistics (NPS5_PSM_LODSTATS=0) none is left, and all else is.
+	PSM_EQ(AddCounting(off, stages, CountingStages::None), size_t {0});
+	PSM_EQ(off.pipelines.size(), listed);
+	PSM_EQ(off.shaders.size(), stages);
+	PSM_CHECK(!off.pipeline_index.contains(seen.Key()));
+	PSM_CHECK(off.usage[b.Key()].levels == std::vector<std::string> {"sky"});
 }
 
 // A clip space of -1 to 1 is corrected in the vertex stage.

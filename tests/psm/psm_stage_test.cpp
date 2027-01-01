@@ -160,8 +160,8 @@ std::vector<uint64_t> PlayChain(uint32_t seed, uint32_t commands, bool threaded)
 		const auto what = rng() % 1000u;
 		if (what < 950) {
 			const uint32_t size = rng() % 48u, seed2 = rng();
-			const auto     free = [&] { return c.ahead.published - c.queue.Done() < Slots; };
-			if (threaded && !free()) StageQueue::WaitUntil(free);
+			const auto     queued = [&] { return c.ahead.published - c.queue.Done(); };
+			if (threaded && queued() >= Slots) StageQueue::SleepUntil([&] { return queued() <= Slots * 3u / 4u; });
 			auto& w = threaded ? c.work[c.ahead.Reserve()] : local;
 			w.raw.resize(size);
 			for (uint32_t k = 0; k < size; k++) w.raw[k] = seed2 * (k + 1u);
@@ -244,6 +244,71 @@ PSM_TEST(stage_wakes_after_it_slept) {
 	PSM_EQ(c.runs, 200);
 }
 
+PSM_TEST(stage_park_full_ring_releases_just_one_slot) {
+	struct Ctx {
+		std::atomic<bool>     first {false}, second {false};
+		uint32_t              data[2] {};
+		std::vector<uint32_t> out;
+	} c;
+	StageQueue q(2, [](void* p, uint32_t slot) {
+		auto& x    = *static_cast<Ctx*>(p);
+		auto& gate = slot == 0 ? x.first : x.second;
+		gate.wait(false);
+		x.out.push_back(x.data[slot]);
+	}, &c, "full", true, true);
+	while (q.parks.load() == 0) std::this_thread::yield(); // publish to an idle worker
+	for (uint32_t i = 1; i <= 2; i++) {
+		c.data[q.Reserve()] = i;
+		q.Publish();
+	}
+	std::thread release([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		c.first.store(true);
+		c.first.notify_one();
+	});
+	const auto slot = q.Reserve(); // second job cannot finish until this returns
+	PSM_EQ(slot, 0u);
+	PSM_EQ(q.Done(), uint64_t {1});
+	c.data[slot] = 3;
+	q.Publish();
+	release.join();
+	c.second.store(true);
+	c.second.notify_one();
+	q.Drain();
+	PSM_CHECK((c.out == std::vector<uint32_t> {1, 2, 3}));
+	PSM_EQ(q.Done(), q.published);
+}
+
+PSM_TEST(stage_park_matches_spin_across_wraps_drains_and_stop) {
+	const auto play = [](bool park) {
+		struct Ctx {
+			uint32_t              data[8] {};
+			std::vector<uint32_t> out;
+		} c;
+		{
+			StageQueue q(8, [](void* p, uint32_t slot) {
+				auto& x = *static_cast<Ctx*>(p);
+				if (x.data[slot] % 113u == 0) std::this_thread::sleep_for(std::chrono::microseconds(80));
+				x.out.push_back(x.data[slot]);
+			}, &c, "bursts", true, park);
+			for (uint32_t i = 0; i < 8192; i++) {
+				c.data[q.Reserve()] = i;
+				q.Publish();
+				if (i % 23u == 0) {
+					q.Drain();
+					PSM_EQ(c.out.size(), size_t {i + 1u});
+					PSM_EQ(c.out.back(), i);
+				}
+			}
+			// Destroy without draining the last burst.
+		}
+		return c.out;
+	};
+	const auto parked = play(true);
+	PSM_EQ(parked.size(), size_t {8192});
+	PSM_CHECK(parked == play(false));
+}
+
 PSM_TEST(stage_random_streams_give_what_one_thread_gives) {
 	for (uint32_t seed = 1; seed <= 12; seed++) {
 		uint64_t   drains = 0;
@@ -309,6 +374,46 @@ PSM_TEST(stage_says_who_touches_what_is_not_theirs) {
 namespace Flush = Libs::Graphics::Psm;
 using Flush::FlushAnswer;
 
+using Libs::Graphics::Psm::StoredRanges;
+
+PSM_TEST(stored_ranges_say_where_draws_may_store) {
+	StoredRanges r;
+	PSM_CHECK(!r.May(0, ~uint64_t {0}, 5));
+	r.Add(1000, 2000);
+	r.Add(1100, 1200); // inside
+	PSM_EQ(r.Count(), 1u);
+	PSM_CHECK(r.May(1999, 2003, 5) && r.May(900, 1001, 5) && r.May(0, 5000, 5) && r.May(1500, 1504, 5));
+	PSM_CHECK(!r.May(2000, 2004, 5) && !r.May(996, 1000, 5));
+	r.AddUnknown(70);
+	PSM_CHECK(r.May(2000, 2004, 70) && r.May(2000, 2004, 70 + StoredRanges::Lately) && !r.May(2000, 2004, 71 + StoredRanges::Lately));
+	for (uint64_t i = 0; i < StoredRanges::Most - 1u; i++) r.Add(10000 + i * 100, 10004 + i * 100);
+	PSM_EQ(r.Count(), StoredRanges::Most);
+	PSM_CHECK(!r.May(2000, 2004, 10000000) && r.May(10000 + (StoredRanges::Most - 2u) * 100, 10001 + (StoredRanges::Most - 2u) * 100, 10000000));
+	r.Add(1200, 1300); // still inside
+	PSM_CHECK(!r.May(2000, 2004, 10000000));
+	for (int i = 0; i < 3; i++) r.Add(5, 6); // too many
+	PSM_CHECK(r.May(2000, 2004, 10000000));
+}
+
+PSM_TEST(stored_ranges_are_seen_by_another_thread) {
+	StoredRanges          r;
+	std::atomic<uint64_t> added {0};
+	std::thread           adds([&] {
+        for (uint64_t i = 0; i < 200; i++) {
+            r.Add(i * 100, i * 100 + 10);
+            added.store(i + 1, std::memory_order_relaxed);
+            if (i == 150) r.AddUnknown(1);
+        }
+    });
+	uint64_t wrong = 0;
+	while (added.load(std::memory_order_relaxed) < 200) {
+		const auto n = r.Count();
+		if (n != 0) wrong += r.May((n - 1) * 100, (n - 1) * 100 + 1, 1000000) ? 0 : 1;
+	}
+	adds.join();
+	PSM_EQ(wrong, uint64_t {0});
+}
+
 PSM_TEST(flush_as_before_without_the_word) {
 	for (uint64_t backlog = 0; backlog < 5; backlog++) {
 		Flush::FlushQuestion q;
@@ -370,6 +475,24 @@ PSM_TEST(flush_of_what_a_thread_waits_for_is_not_held) {
 		q.idle = true;
 		PSM_CHECK(Flush::AskFlush(q) == FlushAnswer::Commit);
 	}
+}
+PSM_TEST(flush_when_the_gpu_has_run_dry) {
+	Flush::FlushDry dry;
+	uint64_t        backlog = 1;
+	uint32_t        asked   = 0;
+	const auto      gpu     = [&] { asked++; return backlog; };
+	for (int i = 0; i < 1000; i++) PSM_CHECK(!dry.BeforeDraw(7, 0, gpu)); // off
+	PSM_EQ(asked, 0u);
+	for (int i = 0; i < 400; i++) PSM_CHECK(!dry.BeforeDraw(8, 300, gpu)); // it has work
+	PSM_CHECK(asked > 0 && asked < 10);
+	backlog      = 0;
+	int  waited  = 0;
+	while (!dry.BeforeDraw(8, 300, gpu)) waited++;
+	PSM_CHECK(waited < 16);
+	// Committed: the next ones count again.
+	int draws = 0;
+	while (!dry.BeforeDraw(9, 300, gpu)) draws++;
+	PSM_CHECK(draws >= 300 && draws < 316);
 }
 PSM_TEST(flush_word_is_a_number_or_turns_of_several) {
 	PSM_EQ(Flush::FlushWord(nullptr).At(900), int64_t {0});

@@ -197,6 +197,39 @@ int main() {
 		CHECK(ParseRenderChoice(WithRenderChoice("x=y\n", kKeys[i]), kKeys, 4) == i); // what the menu writes reads back
 	}
 
+	// The Metal renderer: rows that cannot work are grey.
+	{
+		CHECK(!FrameGenUsable(true) && FrameGenUsable(false));
+		g_env.clear();
+		CHECK(UpscaleUsable(Env, false)); // the Vulkan renderer: always
+		CHECK(!UpscaleUsable(Env, true)); // no word at all
+		g_env["KYTY_METALFX"] = "off";
+		CHECK(!UpscaleUsable(Env, true));
+		g_env["KYTY_METALFX"] = "0";
+		CHECK(!UpscaleUsable(Env, true));
+		g_env["KYTY_METALFX"] = "temporal";
+		CHECK(UpscaleUsable(Env, true));
+		g_env.clear();
+		g_env["KYTY_METALFX_PASS"] = "67008a703cf06422:input";
+		CHECK(UpscaleUsable(Env, true));
+		g_env.clear();
+		g_env["KYTY_METALFX_UE_ROLES"] = "x";
+		CHECK(UpscaleUsable(Env, true));
+		g_env.clear();
+	}
+	// The menu test script.
+	{
+		const auto s = ParseMenuScript("30:fg_on, 10:overlay,x,5:quit,12.5:scale_temporal,:reset,9:fullscreen");
+		CHECK(s.presses.size() == 4 && s.bad == 3);
+		CHECK(s.presses[0].at_ms == 9000 && s.presses[0].item == "fullscreen");
+		CHECK(s.presses[1].at_ms == 10000 && s.presses[2].at_ms == 12500 && s.presses[3].item == "fg_on");
+		CHECK(ParseMenuScript(nullptr).presses.empty() && ParseMenuScript("").bad == 0);
+		CHECK(ParseMenuScript("1.2.3:reset").bad == 1 && ParseMenuScript("-3:reset").bad == 1);
+		std::string many;
+		for (int i = 0; i < 40; i++) many += std::to_string(i) + ":reset,";
+		CHECK(ParseMenuScript(many.c_str()).presses.size() == 32);
+	}
+
 	std::printf("MacosMenuConfigTests: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed == 0 ? 0 : 1;
 }

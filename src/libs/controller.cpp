@@ -8,12 +8,14 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "keel/host/frame_qos.h"
 #include "kernel/pthread.h"
 #include "libs/dualSenseHaptics.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/netPadWire.h"
 #include "libs/padData.h"
+#include "libs/padEvents.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -139,6 +141,7 @@ public:
 	int CheckPortHandle(int handle);
 
 	void SetDevices(int active_id);
+	void SetEvent(PadEvent event, void* context);
 	void Button(int id, uint32_t button, bool down);
 	void Axis(int id, Axis axis, int value);
 	void RightStick(int id, int x, int y);
@@ -172,6 +175,10 @@ private:
 	const int m_type;
 
 	void AddState();
+	void PublishEvent();
+	PadEvent m_event = nullptr;
+	void*    m_event_context = nullptr;
+	bool     m_has_sensors = false;
 	// Emulated tilt: the right stick drives pitch and roll instead of the stick axes.
 	void UpdateEmulatedTilt();
 	// Apply cached output without changing its game-requested lifetime; caller holds m_mutex.
@@ -222,7 +229,7 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 // gamepad call) is always the INNERMOST lock. Never acquire a Kyty pad mutex (g_router_mutex,
 // GameController::m_mutex, the haptics locks) while holding the SDL joystick lock, and do not hold
 // GameController::m_mutex across SDL gamepad calls in SetDevices / StopHostPad (they run on the
-// main thread from pad-added events). The inverse order deadlocked the main thread (window pump)
+// window or pad thread from pad-added events). The inverse order deadlocked the main thread (window pump)
 // against the pad relay thread: spinning wheel, controller dead.
 
 // Maps host gamepads to players; the keyboard follows the configured keyboard player.
@@ -1056,6 +1063,7 @@ NetPadState NetPadFromPacket(const NetPadWire::Packet& packet) {
 }
 
 void NetPadRun(int listen_fd) {
+	Keel::Host::ApplyFrameQos(Keel::Host::FrameThread::Pad);
 	using Clock               = std::chrono::steady_clock;
 	int                client = -1;
 	NetPadWire::Framer framer;
@@ -1216,6 +1224,24 @@ static bool HostInputOnly() {
 	return enabled;
 }
 
+void SetPadEvent(int handle, PadEvent event, void* context) {
+	if (auto* player = PlayerForHandle(handle)) player->SetEvent(event, context);
+}
+
+void GameController::SetEvent(PadEvent event, void* context) {
+	Common::LockGuard lock(m_mutex);
+	m_event = event;
+	m_event_context = context;
+	PublishEvent();
+}
+
+void GameController::PublishEvent() {
+	if (m_event == nullptr) return;
+	PadData data {};
+	pad_fill_data(&data, m_state, m_connected, m_connected_count);
+	m_event(m_event_context, data, m_has_sensors);
+}
+
 void GameController::SetDevices(int active_id) {
 	{
 		Common::LockGuard lock(m_mutex);
@@ -1226,13 +1252,14 @@ void GameController::SetDevices(int active_id) {
 	// SDL gamepad calls take SDL's joystick lock: make them without m_mutex (lock order above). The
 	// callers serialise SetDevices through g_router_mutex, so the state below is still set once per
 	// change.
+	bool has_sensors = false;
 	if (active_id != HOST_INPUT_CONTROLLER_ID && active_id != -1) {
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id));
 		    pad != nullptr) {
 			if (const auto& color = Config::GetControllerColor()) {
 				SetHostPadLED(pad, (*color)[0], (*color)[1], (*color)[2]);
 			}
-			(void)ArmHostPadSensors(pad, false);
+			has_sensors = ArmHostPadSensors(pad, false);
 		}
 	}
 
@@ -1263,6 +1290,8 @@ void GameController::SetDevices(int active_id) {
 	m_vibration_until    = 0;
 	m_trigger_effect     = {};
 	m_state_effect       = {};
+	m_has_sensors        = has_sensors;
+	PublishEvent();
 }
 
 // KYTY_PAD_STATE_COALESCE=1 (default off): an input event that changes no button and no touch
@@ -1284,6 +1313,9 @@ static bool PadStateCoalescing() {
 // Input that changes no button or touch contact updates the newest unread sample, so a burst of
 // stick or sensor events between two reads cannot push unread button or touch changes out.
 void GameController::AddState() {
+	// Before optional Kyty history coalescing. SDL, keyboard and NetPad mutations
+	// are already serialized by this controller, including device changes.
+	PublishEvent();
 	if (m_states_num != 0 && PadStateCoalescing()) {
 		const auto  newest = (m_first_state + m_states_num - 1) % STATES_MAX;
 		const auto& last   = m_states[newest];
@@ -1614,6 +1646,7 @@ void GameController::UpdateEmulatedTilt() {
 	AddState();
 	// Angular velocity is only nonzero while the tilt changes.
 	m_state.gyro = {};
+	PublishEvent();
 }
 
 void GameController::ToggleGyroEmulation(int id) {

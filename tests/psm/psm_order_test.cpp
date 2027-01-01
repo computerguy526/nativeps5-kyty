@@ -2,6 +2,9 @@
 #include "graphics/psm/psm_order.h"
 #include "psm_test.h"
 
+#include <random>
+#include <utility>
+
 using namespace Libs::Graphics::Psm;
 
 static Mark S(uint64_t strict, uint64_t loose = 0) { return {strict, loose}; }
@@ -52,6 +55,56 @@ PSM_TEST(marks_of_both_kinds) {
 	PSM_CHECK(m.Newest(0x1000, 0x3000) == S(7)); // the newer one was behind the loose one
 	m.Note(0x1000, 0x2000, 8, true);
 	PSM_CHECK(m.Newest(0x1000, 0x3000) == S(7, 8));
+}
+
+PSM_TEST(mark_groups_keep_both_kinds_and_coverage) {
+	constexpr uint64_t page = 4096, group = 64 * page, alias = 1ull << 30;
+	WriteMarks m(true);
+	m.Note(group, 2 * group - page, 10);
+	m.Note(0, page, 99); // must not leak into a partial leading group
+	m.Note(2 * group + page, 3 * group, 100, true);
+	PSM_CHECK(!m.Known(group, 2 * group));
+	m.Note(2 * group - 1, 2 * group, 12, true);
+	PSM_CHECK(m.Known(group, 2 * group));
+	PSM_CHECK(m.Newest(group - 1, 2 * group + 1) == S(10, 12));
+	m.Note(alias + 2 * group - 1, alias + 2 * group, 13);
+	PSM_CHECK(m.Newest(group, 2 * group) == S(13)); // last loose mark overwritten via an alias
+	m.Note(group, 2 * group, 14, true);
+	PSM_CHECK(m.Newest(group, 2 * group) == S(0, 14));
+	m.NoteAnywhere(21);
+	PSM_CHECK(m.Newest(group, 2 * group) == S(21, 14));
+	PSM_CHECK(!m.Known(group, 2 * group + 1)); // wide marks do not fill holes
+	m.Note(alias - group, alias + group, 30);
+	PSM_CHECK(m.Known(alias - group, alias + group));
+	PSM_CHECK(m.Newest(alias - group, alias + group) == S(99));
+}
+
+PSM_TEST(mark_groups_match_the_page_scan) {
+	WriteMarks flat(false), groups(true);
+	std::mt19937_64 rng(829);
+	constexpr uint64_t sizes[] = {1, 4095, 4096, 262143, 262144, 262145, 700000,
+	                              16ull << 20, WriteMarks::Most, WriteMarks::Most + 1};
+	const auto compare = [&](uint64_t lo, uint64_t hi) {
+		PSM_CHECK(flat.Newest(lo, hi) == groups.Newest(lo, hi));
+		PSM_EQ(flat.Known(lo, hi), groups.Known(lo, hi));
+	};
+	for (int i = 0; i < 3000; i++) {
+		const auto lo = rng() % (1ull << 32);
+		const auto hi = lo + sizes[rng() % 7];
+		const auto mark = rng() % 8192; // out of order too
+		const bool loose = (rng() & 1u) != 0;
+		for (auto* table: {&flat, &groups}) {
+			table->Note(lo, hi, mark, loose);
+			if (i % 79 == 0) table->Note(0, WriteMarks::Most + 1, i, loose);
+			if (i % 113 == 0) table->NoteAnywhere(i);
+		}
+		compare(lo, hi);
+		compare(lo + (1ull << 30), lo + (1ull << 30) + sizes[rng() % std::size(sizes)]);
+		compare(0, 16ull << 20); // reused after each generation change
+	}
+	compare(UINT64_MAX - WriteMarks::Most, UINT64_MAX);
+	compare(9, 9);
+	compare(10, 9);
 }
 
 // A dispatch's writes are noted when its resources are resolved; other encoders may begin before it is encoded.
@@ -126,6 +179,60 @@ PSM_TEST(order_loose) {
 	PSM_CHECK(o.Needs(S(105), 50) == S(105));
 	o.Begin(1000);
 	PSM_CHECK(o.Needs(S(0, 60), 50) == S(AnyEncoder));
+}
+
+// NPS5_PSM_WAIT_ORDER. A synthetic frame: encoder 1 (a kernel) writes a list, the stream waits on the label behind
+// it, encoder 2 (a pass) reads the list in its vertex stage. The model runs an encoder's vertex work as soon as
+// what it waits for has run; without a wait it runs first (the GPU overlaps them): it reads the list unwritten.
+namespace {
+struct Overlap {
+	WaitOrder order;
+	uint64_t  serial = 0, done = 0; // encoders begun / completed by the GPU
+	bool      passed = false;
+	// Begins a pass; returns whether its vertex stage sees what all encoders before it wrote.
+	bool Pass() {
+		serial++;
+		if (std::exchange(passed, false)) {
+			order.Passed(serial);
+		}
+		return order.Needs(done); // waits for all before it: sees their writes; else it runs ahead of them
+	}
+	void Kernel() { serial++; }
+	void WaitPassedOnPendingLabel() { passed = true; }
+};
+} // namespace
+
+PSM_TEST(wait_order_holds_passes_behind_a_passed_wait) {
+	Overlap o;
+	// Without a wait: nothing is known to be needed (the rule adds no waits to ordinary passes).
+	o.Kernel();
+	PSM_CHECK(!o.Pass());
+	// The race: kernel, wait passed on the pending label, pass. The pass must be held.
+	o.Kernel(); // 3
+	o.WaitPassedOnPendingLabel();
+	PSM_CHECK(o.Pass()); // 4
+	PSM_EQ(o.order.mark, 3u);
+	// Later passes of the frame stay held until the GPU completed encoder 3.
+	PSM_CHECK(o.Pass()); // 5
+	o.done = 2;
+	PSM_CHECK(o.Pass());
+	o.done = 3;
+	PSM_CHECK(!o.Pass());
+	// A newer wait moves the mark on, an older report does not take it back.
+	o.Kernel();
+	o.WaitPassedOnPendingLabel();
+	PSM_CHECK(o.Pass());
+	const auto mark = o.order.mark;
+	o.order.Passed(2);
+	PSM_EQ(o.order.mark, mark);
+	o.done = mark;
+	PSM_CHECK(!o.Pass());
+	// Encoder 1 as the first pass after a wait: nothing before it.
+	WaitOrder first;
+	first.Passed(1);
+	PSM_CHECK(!first.Needs(0));
+	first.Passed(0);
+	PSM_CHECK(!first.Needs(0));
 }
 
 PSM_TEST_MAIN()

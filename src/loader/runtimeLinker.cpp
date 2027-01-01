@@ -11,6 +11,7 @@
 #include "common/guestProbe.h"
 #include "common/hangTrace.h"
 #include "common/hostException.h"
+#include "common/jobDiag.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
 #include "common/profiler.h"
@@ -981,6 +982,25 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 	if (info->type == Common::HostException::ExceptionType::AccessViolation &&
 	    info->access_violation_type == Common::HostException::AccessViolationType::Unknown) {
 		return false;
+	}
+	// NPS5_CRASH_JOBDIAG (default off): the ring of recent kernel sync events and the memory around
+	// the registers, for a fault in the PC range NPS5_CRASH_JOBDIAG_PC (common/jobDiag.h).
+	if (Common::JobDiag::ShouldDumpFault(info->exception_address)) {
+		const Common::JobDiag::NamedValue registers[] = {
+		    {"rax", info->rax}, {"rbx", info->rbx}, {"rcx", info->rcx}, {"rdx", info->rdx},
+		    {"rsi", info->rsi}, {"rdi", info->rdi}, {"rbp", info->rbp}, {"r8", info->r8},
+		    {"r9", info->r9},   {"r10", info->r10}, {"r11", info->r11}, {"r12", info->r12},
+		    {"r13", info->r13}, {"r14", info->r14}, {"r15", info->r15}, {"rsp", info->rsp}};
+		const auto jobdiag = Common::JobDiag::BuildLiveFaultReport(
+		    info->exception_address, info->access_violation_vaddr, info->rbp, registers,
+		    sizeof(registers) / sizeof(registers[0]), [](uint64_t address, void* destination, size_t size) {
+			    if (!IsReadableRange(address, size)) {
+				    return false;
+			    }
+			    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
+			    return true;
+		    });
+		Log::WriteToConsoleAndLog(jobdiag);
 	}
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the module the fault is in, the register file, the faulting code bytes, the top of

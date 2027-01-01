@@ -1,14 +1,24 @@
 // psm: stage resource binder (psm_bind.h).
 
 #include "graphics/psm/psm_bind.h"
+#include "graphics/psm/psm_feedback_early.h"
+#include "graphics/psm/psm_merge.h"
+#include "graphics/psm/psm_bindplan.h"
 
 #include "graphics/psm/psm.h"
 #include "graphics/psm/psm_bindless.h"
+#include "graphics/psm/psm_bindless_publish.h"
+#include "graphics/psm/psm_bindless_keep.h"
 #include "graphics/psm/psm_device.h"
+#include "graphics/psm/psm_dispcap.h"
 #include "graphics/psm/psm_fills.h"
 #include "graphics/psm/psm_lodstats.h"
+#include "graphics/psm/psm_maskcopy.h"
 #include "graphics/psm/psm_memory.h"
+#include "graphics/psm/psm_records.h"
 #include "graphics/psm/psm_settings.h"
+#include "graphics/psm/psm_snapinputs.h"
+#include "common/guestAddress.h"
 #include "graphics/psm/psm_sync.h"
 #include "graphics/psm/psm_target.h"
 #include "graphics/psm/psm_texture.h"
@@ -17,6 +27,7 @@
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h"
 #include "graphics/shader/shaderBindings.h"
+#include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -111,6 +122,48 @@ int64_t ImageMemoMode() {
 	return mode;
 }
 
+// NPS5_PSM_BIND_PLAN (psm_bindplan.h): 0 off, 1 on, 2 shadow (everything is resolved all the same and
+// compared with what the plan holds; nothing of the plan is used). Read once; with it on, BIND_MEMO is
+// not asked.
+int64_t BindPlanMode() {
+	static const int64_t mode = [] {
+		const auto m = EnvInt("NPS5_PSM_BIND_PLAN", 0);
+		if (m < 0 || m > 2) {
+			PSM_LOG("bind plan: NPS5_PSM_BIND_PLAN=%lld unknown, off", static_cast<long long>(m));
+			return int64_t {0};
+		}
+		if (m != 0) {
+			PSM_LOG("bind plan: mode %lld%s", static_cast<long long>(m), m == 2 ? " (shadow)" : "");
+		}
+		return m;
+	}();
+	return mode;
+}
+
+// The texture registry as a plan sees it.
+struct RegistryWorld {
+	uint64_t Global() { return TexturePlanGlobal(); }
+	uint64_t SurfaceGen(const void* s) { return TexturePlanSurfaceGen(s); }
+	uint64_t AddressGen(uint64_t a) { return TexturePlanAddressGen(a); }
+	uint64_t Touch(void* s) { return TexturePlanTouch(s); }
+};
+
+BindPlan::Table& PlanTable() {
+	static auto* table = new BindPlan::Table(2048); // recording thread; 8,192 plans
+	return *table;
+}
+
+// The key: the image count, then the image and the sampler descriptor values.
+void PlanKey(const IR::ResourceSnapshot& snapshot, std::vector<uint32_t>& key) {
+	static_assert(sizeof(IR::DescriptorValue) % 4 == 0);
+	constexpr size_t words = sizeof(IR::DescriptorValue) / 4;
+	key.resize(1 + (snapshot.images.size() + snapshot.samplers.size()) * words);
+	key[0] = static_cast<uint32_t>(snapshot.images.size());
+	std::memcpy(key.data() + 1, snapshot.images.data(), snapshot.images.size() * sizeof(IR::DescriptorValue));
+	std::memcpy(key.data() + 1 + snapshot.images.size() * words, snapshot.samplers.data(),
+	            snapshot.samplers.size() * sizeof(IR::DescriptorValue));
+}
+
 // The surfaces of the images of the stage being resolved.
 std::vector<void*>& BoundSurfaces() {
 	static auto* list = new std::vector<void*>;
@@ -128,6 +181,14 @@ ImageMemo& ImageMemoOf(const ShaderModule& module, const IR::ResourceSnapshot& s
 	return (*memos)[hash % ImageMemos];
 }
 
+// The argument slots that BIND_MEMO and a bind plan keep: images and samplers (everything but buffers,
+// shader data and the fixed blocks).
+bool IsPlanSlot(Kind kind) {
+	return !(kind == Kind::Buffers || kind == Kind::UniformBuffers || kind == Kind::Gds ||
+	         kind == Kind::BdaPagetable || kind == Kind::FaultBuffer || kind == Kind::FlattenedSrt ||
+	         kind == Kind::ShaderData || kind == Kind::MipStats || kind == Kind::SharedMemory);
+}
+
 struct Resolver {
 	const IR::CompiledShaderInfo& info;
 	const IR::ResourceSnapshot&   snapshot;
@@ -137,6 +198,11 @@ struct Resolver {
 	bool                          evaluated = false; // the write ranges, for this stage
 	bool                          stable    = true;  // every image so far may be kept (ImageMemo)
 	bool                          counts    = false; // the stage counts what it samples (LodStats)
+	// NPS5_PSM_BIND_PLAN: what the images resolved to, for a plan (null: no plan is made); plan_ok:
+	// every one may be kept.
+	std::vector<BindPlan::SurfaceUse>* plan_uses   = nullptr;
+	std::vector<BindPlan::Field>*      plan_fields = nullptr;
+	bool                               plan_ok     = true;
 	bool                          marks     = false; // a vertex stage whose reads are ordered (StageBindings::memory_mark)
 
 	// Guest buffer `index` at argument slot `slot`.
@@ -152,8 +218,11 @@ struct Resolver {
 		const auto base       = address & ~uint64_t {3};
 		const auto adjustment = static_cast<uint32_t>(address - base);
 		// Ordered: it may commit and wait; ResolveStage then resolves the stage again.
+		static const bool laps    = Memory::ResolveLaps(); // NPS5_PSM_RESOLVE_LAPS (off)
+		const uint64_t    lookup0 = laps ? NowNs() : 0;
 		const auto ref = address != 0 && size != 0 ? Memory::ResolveOrdered(base, size + adjustment)
 		                                           : Memory::BufferRef {};
+		if (laps) Memory::CountResolve(Memory::ResolveCount::LookupNs, NowNs() - lookup0);
 		if (!ref || ref.size <= adjustment) {
 			Null(slot, index);
 			return;
@@ -161,7 +230,31 @@ struct Resolver {
 		// Whole dwords: the shader bounds-checks in dwords. A read-only binding keeps its last
 		// partial dword.
 		const auto bytes = resource.written ? ref.size & ~uint64_t {3} : (ref.size + 3u) & ~uint64_t {3};
+		// NPS5_PSM_SNAP_INPUTS (psm_snapinputs.h, off): a copy of the bytes as they are now.
+		static const SnapInputs snap = SnapInputs::Parse(std::getenv("NPS5_PSM_SNAP_INPUTS"), std::getenv("NPS5_PSM_SNAP_BYTES"));
+		if (snap.On() && dispatch == nullptr && !resource.written && snap.Wants(info.shader_hash, ref.size)) [[unlikely]] {
+			std::vector<uint8_t> copy(std::max<uint64_t>(bytes, 4u), 0);
+			std::memcpy(copy.data(), Guest::Ptr<const void>(base), ref.size);
+			const auto up = Memory::Upload(copy.data(), copy.size(), 16);
+			if (up.buffer != nil) {
+				static uint64_t snapped = 0;
+				if ((snapped++ & 0xffffu) == 0) {
+					PSM_LOG("snap inputs: %llu buffers copied (last: shader %016llx, %llu bytes)", static_cast<unsigned long long>(snapped),
+					        static_cast<unsigned long long>(info.shader_hash), static_cast<unsigned long long>(ref.size));
+				}
+				args.Buffer(slot, up.gpu_address, copy.size());
+				PackOffset(index, adjustment);
+				Sync::NoteGpuRead(base, ref.size);
+				return;
+			}
+		}
 		args.Buffer(slot, ref.gpu_address, std::max<uint64_t>(bytes, 4u));
+		if (DispCap::Noting()) [[unlikely]] { // NPS5_PSM_DISPCAP (psm_dispcap.h)
+			DispCap::NoteBuffer(slot, base, std::max<uint64_t>(bytes, 4u), resource.written, snapshot.buffers[index].dwords.data());
+		}
+		if (Merge::Noting()) [[unlikely]] { // KYTY_DISPATCH_MERGE (psm_merge.h)
+			Merge::NoteBuffer(base, std::max<uint64_t>(bytes, 4u), resource.written);
+		}
 		PackOffset(index, adjustment);
 		if (marks) {
 			out.memory_mark.Take(Sync::WriteMark(base, ref.size));
@@ -169,7 +262,12 @@ struct Resolver {
 		// (The foliage lever leaves a vertex program's stores out, psm_foliage.h: its binding still
 		// says written, the function writes nothing.)
 		if (resource.written && (out.writes_memory || info.stage != ShaderType::Vertex)) {
+			const uint64_t notes0 = laps ? NowNs() : 0;
 			NoteWrites(index, descriptor, address, ref.size - adjustment);
+			if (dispatch != nullptr) {
+				Records::NoteBuffer(index, address, ref.size - adjustment);
+			}
+			if (laps) Memory::CountResolve(Memory::ResolveCount::NotesNs, NowNs() - notes0);
 			// Kyty's rule for metadata fills: no read-modify-write, no XOR (a hash, not a fill).
 			if (dispatch != nullptr && !resource.read && !info.info.has_bitwise_xor &&
 			    IsMetadataRange(base, ref.size)) {
@@ -177,6 +275,10 @@ struct Resolver {
 				                     snapshot.uniform_fill.resource == index;
 				// Metadata is small. A larger binding that is not known to be filled whole (a heap, a
 				// queue of a whole scene) says nothing about metadata that lies in it too.
+				// NPS5_PSM_META_MASKCOPY (off): a masked-copy kernel says itself what it writes (psm_maskcopy.h).
+				if (!dispatch->fill && !uniform && MaskCopyWrite(index, base, ref.size)) {
+					return;
+				}
 				if (!dispatch->fill && !uniform && ref.size > MetadataLimit) {
 					return;
 				}
@@ -203,6 +305,52 @@ struct Resolver {
 				}
 			}
 		}
+	}
+
+	// True: the kernel is one of NPS5_PSM_META_MASKCOPY's and its write was noted - count elements, each piece of metadata
+	// with the word that the source holds for it - instead of a write of an unknown word to the whole binding.
+	[[nodiscard]] bool MaskCopyWrite(uint32_t index, uint64_t base, uint64_t size) const {
+		const auto& rules = MaskCopy::EnvRules();
+		static const bool said = [&rules] {
+			uint32_t rejected = 0;
+			(void)MaskCopy::EnvRules(&rejected);
+			if (rejected != 0 || !rules.empty()) {
+				PSM_LOG("metadata: masked-copy rules %zu, left out %u", rules.size(), rejected);
+			}
+			return true;
+		}();
+		(void)said;
+		if (rules.empty()) {
+			return false;
+		}
+		const auto* rule = MaskCopy::Find(rules, info.shader_hash, index);
+		if (rule == nullptr || rule->src >= info.info.buffers.size() || info.info.buffers[rule->src].written) {
+			return false;
+		}
+		const auto w = MaskCopy::Decide(*rule, snapshot.flattened_srt, size / 4u, 0);
+		if (!w.known) {
+			return false;
+		}
+		const auto source = Decode<ShaderBufferResource>(snapshot.buffers[rule->src]);
+		uint32_t   word   = 0;
+		const bool read   = w.fill && source.Base48() != 0 && Memory::Read(source.Base48(), &word, sizeof(word));
+		uint32_t   noted  = 0;
+		if (w.fill && read && w.bytes != 0) {
+			NoteMetadataWrite(base, w.bytes, true, word);
+		} else if (!w.fill && w.bytes != 0) {
+			noted = NoteMetadataCopy(base, w.bytes, source.Base48(), w.mask);
+		}
+		// (A fill whose word could not be read, a piece that wraps in the source: the ranges keep their state.)
+		static const int64_t lines = EnvInt("NPS5_PSM_META_MASKCOPY_LOG", 0);
+		if (static int64_t logged = 0; logged < lines) {
+			logged++;
+			PSM_LOG("metadata maskcopy f%llu: cs %016llx 0x%llx+0x%llx of 0x%llx %s word %08x%s mask %08x src 0x%llx pieces %u",
+			        static_cast<unsigned long long>(GetCounters().presents.load(std::memory_order_relaxed)),
+			        static_cast<unsigned long long>(info.shader_hash), static_cast<unsigned long long>(base),
+			        static_cast<unsigned long long>(w.bytes), static_cast<unsigned long long>(size), w.fill ? "fill" : "copy", word,
+			        w.fill && !read ? " (not read)" : "", w.mask, static_cast<unsigned long long>(source.Base48()), noted);
+		}
+		return true;
 	}
 
 	// Whether the stage reads metadata of about `size` bytes: what it writes to other metadata is a
@@ -259,6 +407,9 @@ struct Resolver {
 		out.null_buffers++;
 		g_stats.null_buffers++;
 		args.Buffer(slot, null.gpu_address, 16);
+		if (DispCap::Noting()) [[unlikely]] {
+			DispCap::NoteNull(slot);
+		}
 		if (ShaderRecompiler::GetCodegenOptions().null_buffer_share) {
 			PackOffset(index, ShaderRecompiler::NullBufferMarkerOffset);
 		}
@@ -292,14 +443,35 @@ struct Resolver {
 			TextureRef ref;
 			if (g_image_hook != nullptr && dispatch == nullptr && g_image_hook(info, index, ref)) [[unlikely]] {
 				// (the hook's texture)
+				plan_ok = false;
 			} else if (dispatch != nullptr || !Fills::StandInActive() ||
 			    !Fills::StandIn(info, index, words.data(), use, ref)) {
 				ref = GetTexture(words.data(), use);
 			}
 			std::memcpy(&args.slots[binding.slot + i], &ref.resource_id, sizeof(uint64_t));
+			if (DispCap::Noting()) [[unlikely]] {
+				DispCap::NoteImage(binding.slot + i, ref.texture, resource.written, words.data());
+			}
 			if (counts && index < info.bindings.mip_stats_count) {
-				out.shader_data[info.bindings.MipStatsOffsetDword() + index] = LodStats::Field(
+				const auto dword = info.bindings.MipStatsOffsetDword() + index;
+				out.shader_data[dword] = LodStats::Field(
 				    snapshot.images[index].dwords.data(), ref.first_level, LodStats::CountClamped());
+				if (plan_fields != nullptr) {
+					plan_fields->push_back({dword, out.shader_data[dword]});
+				}
+			}
+			if (plan_uses != nullptr) {
+				plan_ok &= ref.plannable;
+				BindPlan::SurfaceUse use;
+				use.surface = ref.surface;
+				if (ref.surface != nullptr) {
+					use.gen    = TexturePlanSurfaceGen(ref.surface);
+					use.serial = ref.version;
+				} else {
+					use.address = TextureAddressOf(words.data());
+					use.gen     = TexturePlanAddressGen(use.address);
+				}
+				plan_uses->push_back(use);
 			}
 			stable &= ref.stable;
 			if (ref.surface != nullptr && ImageMemoMode() != 0) {
@@ -338,10 +510,16 @@ struct Resolver {
 				words[0] &= ~(0x7u << 12u);
 			}
 			args.Resource(binding.slot + i, GetSamplerId(words.data(), resource.force_point_filtering));
+			if (DispCap::Noting()) [[unlikely]] {
+				DispCap::NoteSampler(binding.slot + i, SamplerDescriptor(words.data(), resource.force_point_filtering));
+			}
 		}
 	}
 
 	void Upload(uint32_t slot, std::span<const uint32_t> words) {
+		if (DispCap::Noting()) [[unlikely]] {
+			DispCap::NoteUpload(slot, words);
+		}
 		if (words.empty()) {
 			const auto null = Memory::Null();
 			args.Buffer(slot, null.gpu_address, 16);
@@ -353,6 +531,9 @@ struct Resolver {
 
 	void Plain(uint32_t slot, id<MTLBuffer> buffer) {
 		args.Buffer(slot, buffer.gpuAddress, buffer.length);
+		if (DispCap::Noting()) [[unlikely]] {
+			DispCap::NotePlain(slot, buffer);
+		}
 	}
 };
 
@@ -376,10 +557,41 @@ static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& i
 		    .texture   = [](const uint32_t* words, const ViewUse& use) { return GetTexture(words, use); },
 		    .numeric   = Prospero::SampledTextureNumericClass,
 		    .view      = ViewUseOf,
-		    .resident  = [](id<MTLAllocation> a) { Memory::AddResident(a, Memory::ResidencyClass::Static); }};
+		    .resident  = [](id<MTLAllocation> a) { Memory::AddResident(a, Memory::ResidencyClass::Static); },
+		    .residency_dirty  = Memory::ResidencyDirty,
+		    .commit_residency = Memory::CommitNewResidents,
+		    .plan_global      = [] { return TexturePlanGlobal(); },
+		    .surface_gen      = [](const void* s) { return TexturePlanSurfaceGen(s); },
+		    .touch            = [](void* s) { return TexturePlanTouch(s); },
+		    .version          = BindlessSameTick::ParseMode(std::getenv("NPS5_PSM_BINDLESS_SAME_TICK")) == 1
+		                            ? +[](uint64_t a, uint64_t size) { return Memory::Version(a, size); }
+		                            : nullptr,
+		    .bytes            = BindlessSameTick::ParseMode(std::getenv("NPS5_PSM_BINDLESS_SAME_TICK")) == 2
+		                            ? +[](uint64_t a, uint64_t size) -> const void* {
+			                              return Memory::IsMapped(a, size) ? LibKernel::Memory::GuestReadPtr(a, size) : nullptr;
+		                              }
+		                            : nullptr};
 		BindlessTable::Options options;
 		options.eager  = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_BINDLESS_EAGER", 256), 0, 65536));
+		// NPS5_PSM_FEEDBACK_DROP=1: pixel programs raise no feedback, so a key only a pixel program samples is found by resolving
+		// its heap whole (psm_feedback_early.h DropFeedback).
+		if (FeedbackEarly::ParseOn(std::getenv("NPS5_PSM_FEEDBACK_DROP"))) options.eager = UINT32_MAX;
 		options.budget = static_cast<uint32_t>(std::clamp<int64_t>(EnvInt("NPS5_PSM_BINDLESS_BUDGET", 256), 1, 65536));
+		const auto publish     = BindlessPublish::ParseMode(std::getenv("NPS5_PSM_BINDLESS_RESIDENT_FIRST")); // (default 1)
+		options.resident_first = publish != BindlessPublish::Mode::Count;
+		options.publish_batch  = BindlessPublish::Batched(publish);
+		options.copy_first     = publish == BindlessPublish::Mode::CopyFirst; // =3 (off: in place)
+		if (options.copy_first) {
+			PSM_LOG("bindless: NPS5_PSM_BINDLESS_RESIDENT_FIRST=3: a word that waits for the residency commit goes into a new copy "
+			        "of its region while an older tick may still run");
+		}
+		options.bulk = BindlessBulk::Enabled(std::getenv("NPS5_PSM_BINDLESS_BULK")); // (psm_bindless_bulk.h, off)
+		options.keep = BindlessKeep::ParseMode(std::getenv("NPS5_PSM_BINDLESS_KEEP")); // (psm_bindless_keep.h, off)
+		options.same_tick = host.version != nullptr ? 1 : host.bytes != nullptr ? 2 : 0; // NPS5_PSM_BINDLESS_SAME_TICK (off)
+		if (options.same_tick != 0) {
+			PSM_LOG("bindless: NPS5_PSM_BINDLESS_SAME_TICK=%d: a heap checked again in a tick with the same span %s is not read again",
+			        options.same_tick, options.same_tick == 1 ? "version" : "bytes");
+		}
 		options.volumes_as_arrays = ShaderRecompiler::GetCodegenOptions().bindless_3d_as_array;
 		options.runtime_int       = ShaderRecompiler::GetCodegenOptions().runtime_int_images;
 		PSM_LOG("bindless images: table made");
@@ -387,9 +599,12 @@ static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& i
 	}();
 	static std::vector<uint32_t>       srt;
 	static std::vector<id<MTLTexture>> targets;
+	const auto start = NowNs();
 	srt = snapshot.flattened_srt;
 	targets.clear();
 	table->Prepare(snapshot.bindless_heaps, info.info.images, srt, targets);
+	g_stats.bindless_ns += NowNs() - start;
+	g_stats.bindless_stages++;
 	out.bindless = table;
 	for (id<MTLTexture> base: targets) {
 		out.reads_images = true;
@@ -404,13 +619,23 @@ static std::span<const uint32_t> PrepareBindless(const IR::CompiledShaderInfo& i
 		logged       = tick + 1000;
 		const auto s = table->GetStats();
 		PSM_LOG("bindless: %llu stages, %u heaps, %u keys, %u slots, %u words; lookups %llu flagged %llu "
-		        "requests %llu changed %llu versions %llu idle %llu full %llu evicted %llu",
+		        "requests %llu changed %llu versions %llu idle %llu full %llu evicted %llu | publish in flight: hazards %llu "
+		        "commits %llu batched %llu copies %llu | keep %d: kept %llu checked %llu wrong %llu | T# reads: alone %llu clusters %llu "
+		        "(%llu keys) bulk %d | same tick %d: skipped %llu of %llu updates",
 		        static_cast<unsigned long long>(s.stages), s.heaps, s.keys, s.slots, s.used,
 		        static_cast<unsigned long long>(s.lookups), static_cast<unsigned long long>(s.flagged),
 		        static_cast<unsigned long long>(s.requests), static_cast<unsigned long long>(s.changed),
 		        static_cast<unsigned long long>(s.versions), static_cast<unsigned long long>(s.idle),
 		        static_cast<unsigned long long>(s.full),
-		        static_cast<unsigned long long>(s.evicted));
+		        static_cast<unsigned long long>(s.evicted), static_cast<unsigned long long>(s.publish_hazards),
+		        static_cast<unsigned long long>(s.publish_commits), static_cast<unsigned long long>(s.publish_batched),
+		        static_cast<unsigned long long>(s.publish_copies),
+		        table->GetOptions().keep,
+		        static_cast<unsigned long long>(s.kept), static_cast<unsigned long long>(s.keep_checked),
+		        static_cast<unsigned long long>(s.keep_wrong), static_cast<unsigned long long>(s.read_keys),
+		        static_cast<unsigned long long>(s.read_clusters), static_cast<unsigned long long>(s.read_clustered),
+		        table->GetOptions().bulk ? 1 : 0, table->GetOptions().same_tick,
+		        static_cast<unsigned long long>(s.same_tick_skips), static_cast<unsigned long long>(s.updates));
 	}
 	return srt;
 }
@@ -465,6 +690,13 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 	    layout.dispatch_thread_dword + 3u <= out.shader_data.size()) {
 		std::copy_n(dispatch->threads, 3, out.shader_data.begin() + layout.dispatch_thread_dword);
 	}
+	// KYTY_CALL_TARGET_SLOTS: this dispatch's callee addresses (a slot without one stays 0: no
+	// target pair is 0, so its compare never matches).
+	if (dispatch != nullptr && layout.call_target_dword != IR::PushData::NoStart &&
+	    layout.call_target_dword + layout.call_target_dwords <= out.shader_data.size()) {
+		const auto n = std::min<size_t>(layout.call_target_dwords, dispatch->call_targets.size());
+		std::copy_n(dispatch->call_targets.begin(), n, out.shader_data.begin() + layout.call_target_dword);
+	}
 	for (uint32_t i = 0; i < layout.mip_stats_count; i++) {
 		out.shader_data[layout.MipStatsOffsetDword() + i] = NoMipCounter;
 	}
@@ -494,7 +726,8 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 		ImageMemo* memo  = nullptr;
 		bool       known = false;
 		uint64_t   stamp = 0;
-		if (ImageMemoMode() != 0 && dispatch == nullptr && !module.refl.uses_bindless && !resolver.counts &&
+		if (ImageMemoMode() != 0 && BindPlanMode() == 0 && dispatch == nullptr && !module.refl.uses_bindless &&
+		    !resolver.counts &&
 		    !snapshot.images.empty()) {
 			memo  = &ImageMemoOf(module, snapshot);
 			stamp = TextureStamp();
@@ -516,11 +749,67 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				}
 			}
 		}
-		const bool reuse = known && ImageMemoMode() != 2;
+		// NPS5_PSM_BIND_PLAN: images and samplers as a plan holds them.
+		const auto plan_mode = BindPlanMode();
+		const bool lap       = plan_mode != 0 && dispatch == nullptr && !module.refl.uses_bindless &&
+		                       !snapshot.images.empty() && !Fills::StandInActive();
+		uint64_t   image_ns  = 0;
+		BindPlan::Entry* plan      = nullptr;
+		bool             plan_held = false;
+		uint64_t         plan_hash = 0, plan_global = 0;
+		static auto*     plan_key    = new std::vector<uint32_t>;
+		static auto*     plan_uses   = new std::vector<BindPlan::SurfaceUse>;
+		static auto*     plan_fields = new std::vector<BindPlan::Field>;
+		if (lap) {
+			const auto t0 = NowNs();
+			g_stats.plan_asked++;
+			g_stats.plan_counting += resolver.counts ? 1 : 0;
+			PlanKey(snapshot, *plan_key);
+			plan_hash   = XXH3_64bits_withSeed(plan_key->data(), plan_key->size() * 4u,
+			                                   reinterpret_cast<uintptr_t>(&module));
+			plan_global = TexturePlanGlobal();
+			plan        = PlanTable().Find(plan_hash, &module, *plan_key);
+			if (plan != nullptr) {
+				g_stats.plan_found++;
+				if (plan->aux != 0 && plan->aux == TextureStamp()) {
+					g_stats.plan_memo_rule++;
+				}
+				RegistryWorld world;
+				plan_held = BindPlan::Holds(*plan, world);
+				if (plan_held && g_image_hook != nullptr) { // the hook may take an image now
+					for (uint32_t i = 0; i < info.info.images.size() && plan_held; i++) {
+						TextureRef ignored;
+						plan_held = !g_image_hook(info, i, ignored);
+					}
+				}
+			}
+			if (plan_held) {
+				g_stats.plan_held++;
+				if (plan_mode == 1) {
+					for (const auto& [slot, value]: plan->slots) {
+						args.slots[slot] = value;
+					}
+					for (const auto& field: plan->fields) {
+						out.shader_data[field.dword] = field.value;
+					}
+				}
+			} else {
+				plan = nullptr;
+			}
+			plan_uses->clear();
+			plan_fields->clear();
+			resolver.plan_uses   = plan_uses;
+			resolver.plan_fields = plan_fields;
+			g_stats.plan_cost_ns += NowNs() - t0;
+		}
+		const bool reuse  = (known && ImageMemoMode() != 2) || (plan_held && plan_mode == 1);
 		bool       differ = false;
 		// Shader data last: the buffers pack their base adjustments into it.
 		const SlotBinding* shader_data = nullptr;
 		for (const auto& binding: refl.bindings) {
+			if (DispCap::Noting()) [[unlikely]] {
+				DispCap::NoteBinding(static_cast<uint32_t>(binding.kind), binding.slot);
+			}
 			const auto* source    = IR::FindBinding(layout, binding.kind);
 			const auto  resources = source != nullptr ? std::span<const uint32_t>(source->resources)
 			                                          : std::span<const uint32_t> {};
@@ -533,7 +822,9 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 					break;
 				case Kind::Samplers:
 					if (!reuse) {
+						const auto t0 = lap ? NowNs() : 0;
 						resolver.Samplers(binding, resources);
+						image_ns += lap ? NowNs() - t0 : 0;
 					}
 					break;
 				case Kind::Gds:
@@ -553,6 +844,9 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 					}
 					const auto null = Memory::Null();
 					args.Buffer(binding.slot, null.gpu_address, null.size);
+					if (DispCap::Noting()) [[unlikely]] {
+						DispCap::NoteNull(binding.slot);
+					}
 					break;
 				}
 				case Kind::SharedMemory: {
@@ -563,14 +857,69 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 						return false;
 					}
 					args.Buffer(binding.slot, lds.gpuAddress, lds_bytes);
+					if (DispCap::Noting()) [[unlikely]] {
+						DispCap::NoteLds(binding.slot, lds_bytes);
+					}
 					out.shares_memory = true;
 					break;
 				}
 				default:
 					if (!reuse) {
+						const auto t0 = lap ? NowNs() : 0;
 						resolver.Images(binding, resources);
+						image_ns += lap ? NowNs() - t0 : 0;
 					}
 					break;
+			}
+		}
+		if (lap && !reuse) {
+			g_stats.plan_image_ns += image_ns;
+			if (plan != nullptr) { // =2: what the plan holds against what was resolved
+				g_stats.plan_compared++;
+				bool same = true;
+				for (const auto& [slot, value]: plan->slots) {
+					same &= args.slots[slot] == value;
+				}
+				for (const auto& field: plan->fields) {
+					same &= out.shader_data[field.dword] == field.value;
+				}
+				if (same) {
+					g_stats.plan_held_image_ns += image_ns;
+				} else {
+					RegistryWorld world;
+					if (!BindPlan::GensHold(*plan, world)) {
+						g_stats.plan_raced++; // the resolve itself moved the registry
+					} else if (g_stats.plan_wrong++ < 16) {
+						PSM_LOG("bind plan: WRONG: shader %016llx plan %llu binds other images or fields than it holds",
+						        static_cast<unsigned long long>(module.key), static_cast<unsigned long long>(plan->uid));
+					}
+				}
+			}
+			// A new plan: every image may be kept, and nothing moved while they were resolved.
+			bool moved = plan_global == 0 || TexturePlanGlobal() != plan_global;
+			for (size_t i = 0; i < plan_uses->size() && !moved; i++) {
+				const auto& use = (*plan_uses)[i];
+				moved = (use.surface != nullptr ? TexturePlanSurfaceGen(use.surface)
+				                                : TexturePlanAddressGen(use.address)) != use.gen;
+			}
+			if (!resolver.plan_ok) {
+				g_stats.plan_unstable++;
+			} else if (moved) {
+				g_stats.plan_moved++;
+			} else {
+				g_stats.plan_recorded++;
+				auto& entry  = PlanTable().Insert(plan_hash, &module, *plan_key);
+				entry.global = plan_global;
+				entry.aux    = TextureStamp();
+				entry.surfaces.assign(plan_uses->begin(), plan_uses->end());
+				entry.fields.assign(plan_fields->begin(), plan_fields->end());
+				for (const auto& binding: refl.bindings) {
+					if (IsPlanSlot(binding.kind)) {
+						for (uint32_t i = 0; i < binding.count; i++) {
+							entry.slots.emplace_back(binding.slot + i, args.slots[binding.slot + i]);
+						}
+					}
+				}
 			}
 		}
 		if (known && !reuse) { // NPS5_PSM_BIND_MEMO=2
@@ -593,11 +942,7 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 				memo->samplers = snapshot.samplers;
 				memo->slots.clear();
 				for (const auto& binding: refl.bindings) {
-					const auto kind = binding.kind;
-					if (kind == Kind::Buffers || kind == Kind::UniformBuffers || kind == Kind::Gds ||
-					    kind == Kind::BdaPagetable || kind == Kind::FaultBuffer ||
-					    kind == Kind::FlattenedSrt || kind == Kind::ShaderData ||
-					    kind == Kind::MipStats || kind == Kind::SharedMemory) {
+					if (!IsPlanSlot(binding.kind)) {
 						continue;
 					}
 					for (uint32_t i = 0; i < binding.count; i++) {
@@ -607,6 +952,9 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 			}
 		}
 		if (shader_data != nullptr) {
+			if (DispCap::Noting()) [[unlikely]] {
+				DispCap::NoteBinding(static_cast<uint32_t>(shader_data->kind), shader_data->slot);
+			}
 			resolver.Upload(shader_data->slot, out.shader_data);
 		}
 	}
@@ -619,11 +967,24 @@ static bool ResolveOnce(const ShaderStageRuntime& stage, const ShaderModule& mod
 static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
 	static const auto words = Settings::Pointers(std::getenv("KYTY_BACK_ADDRESS_BASES"),
 	                                             std::getenv("KYTY_BACK_ADDRESS_BASES_GFX"),
-	                                             std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"));
+	                                             std::getenv("KYTY_DMA_PREFAULT_EXTENT_KB"),
+	                                             std::getenv("KYTY_DMA_PREFAULT_BASES_KB"),
+	                                             std::getenv("KYTY_BDA_FAULT_NEIGHBOURS_KB"));
 	if (!words.Any() || !stage) {
 		return;
 	}
 	const auto& resources = *stage.resources;
+	// The heaps of a compute program (psm_heaps.h): a base in any pair of its user data or flattened SRT, whole behind it; what is
+	// mapped inside one later comes before the next program reads.
+	if (words.heaps != 0 && compute) {
+		auto& heaps = Memory::HeapWalker();
+		heaps.SetBytes(words.heaps);
+		(void)heaps.Pending([](uint64_t start, uint64_t size) { (void)Memory::BackPointer(start, size); });
+		(void)heaps.Stage(
+		    resources.user_data, stage.program->user_data_base, resources.flattened_srt, Memory::MapGeneration(),
+		    Memory::FlipCount(), [](uint64_t base) { return Memory::MappedSpan(base, 1) != 0; },
+		    [](uint64_t base, uint64_t bytes) { (void)Memory::BackPointer(base, bytes); }); // (a heap has holes)
+	}
 	if (const auto bytes = compute ? words.bases : words.draws; bytes != 0) {
 		for (const auto base:
 		     AddressBases::Bases(resources.flattened_srt, stage.program->info.address_bases)) {
@@ -640,6 +1001,7 @@ static void BackPointers(const ShaderStageRuntime& stage, bool compute) {
 
 bool ResolveStage(const ShaderStageRuntime& stage, const ShaderModule& module, StageBindings& out,
                   const DispatchBind* dispatch) {
+	Memory::NoteWriterForLog(stage.program != nullptr ? stage.program->shader_hash : 0);
 	if (module.refl.uses_bda) {
 		BackPointers(stage, dispatch != nullptr);
 	}
@@ -679,6 +1041,35 @@ void SetImageHook(ImageHook hook) {
 
 BindStats GetBindStats() noexcept {
 	return g_stats;
+}
+
+int FormatBindPlanStats(char* out, int size, uint32_t frames) {
+	static BindStats prev;
+	const auto       now = g_stats;
+	if (BindPlanMode() == 0 || frames == 0) {
+		prev = now;
+		return 0;
+	}
+	const double f      = frames;
+	const auto   d      = [&](uint64_t BindStats::*m) { return double(now.*m - prev.*m) / f; };
+	const auto   counts = GetTexturePlanCounts();
+	static TexturePlanCounts prev_counts;
+	const double asked  = d(&BindStats::plan_asked);
+	const int    n      = std::snprintf(
+        out, static_cast<size_t>(size),
+        "mode %lld asked %.0f/f (counting %.0f) found %.0f held %.0f (%.1f %%; BIND_MEMO's rule %.0f) | images ns "
+        "%.3f ms/f, plan lookups %.3f ms/f, held-for %.3f ms/f | recorded %.1f/f, not kept: unstable %.1f moved "
+        "%.1f | compared %llu wrong %llu raced %llu | registry moves %.1f/f drops %.2f/f",
+        static_cast<long long>(BindPlanMode()), asked, d(&BindStats::plan_counting), d(&BindStats::plan_found),
+        d(&BindStats::plan_held), asked > 0 ? 100.0 * d(&BindStats::plan_held) / asked : 0.0,
+        d(&BindStats::plan_memo_rule), d(&BindStats::plan_image_ns) / 1e6, d(&BindStats::plan_cost_ns) / 1e6,
+        d(&BindStats::plan_held_image_ns) / 1e6, d(&BindStats::plan_recorded), d(&BindStats::plan_unstable),
+        d(&BindStats::plan_moved), (unsigned long long)now.plan_compared, (unsigned long long)now.plan_wrong,
+        (unsigned long long)now.plan_raced, double(counts.moves - prev_counts.moves) / f,
+        double(counts.drops - prev_counts.drops) / f);
+	prev        = now;
+	prev_counts = counts;
+	return n;
 }
 
 // Declares the GPU-written images of the stage to the encoder, once per encoder and usage.

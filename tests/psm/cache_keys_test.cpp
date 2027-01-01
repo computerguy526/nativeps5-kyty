@@ -115,10 +115,22 @@ PSM_TEST(our_options_are_not_in_a_record) {
 		PSM_EQ(VariantOf(flag | ShaderFlagRectList), uint32_t(VariantRectList));
 	}
 	for (const uint32_t flag: {uint32_t(ShaderFlagFixupClipSpace), uint32_t(ShaderFlagFlipY), uint32_t(ShaderFlagRectList),
-	                           uint32_t(ShaderFlagRayLimit)}) {
+	                           uint32_t(ShaderFlagRayLimit), uint32_t(ShaderFlagNoDepthExport)}) {
 		PSM_CHECK(VariantOf(flag) != 0);
 		PSM_EQ(FlagsOf(VariantOf(flag)), flag);
 	}
+}
+
+// NPS5_PSM_DROP_DEPTH_EXPORT's pixel variant is a record of its own (a prepare builds it, not the program with the depth export
+// that Metal refuses without a depth target), and a program without the flag keeps its old record.
+PSM_TEST(no_depth_export_is_a_variant_of_its_own) {
+	PSM_EQ(VariantOf(ShaderFlagNoDepthExport), uint32_t(VariantNoDepthExport));
+	PSM_EQ(VariantOf(ShaderFlagNoDepthExport | ShaderFlagRectList), uint32_t(VariantNoDepthExport | VariantRectList));
+	PSM_EQ(VariantOf(0), 0u);
+	const ShaderRecord base {100, 200, 4, 0, 0}, dropped {100, 200, 4, VariantNoDepthExport, 0};
+	PSM_CHECK(base.Key() != dropped.Key());
+	PSM_EQ(FlagsOf(dropped.variant), uint32_t(ShaderFlagNoDepthExport));
+	PSM_EQ(FlagsOf(base.variant), 0u);
 }
 
 // What Metal does not read leaves the key as it is.

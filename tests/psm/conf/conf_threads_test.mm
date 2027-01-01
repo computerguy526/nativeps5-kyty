@@ -2,11 +2,13 @@
 // Streams for the draw stage (NPS5_PSM_THREADS=1, psm_stage.h): run the suite with it 0 and 1 and compare the result files
 // (PSM_CONF_OUT) byte by byte; each case also prints a hash of its pictures.
 //   threads_many_draws     frames of PSM_CONF_DRAWS (5000) small draws, timed ("BENCH" lines; PSM_CONF_FRAMES, default 12)
+//   threads_storing_draws  the same, and every sixth writes memory from its vertex shader, every third has a vertex table
 //   threads_random_streams random draws, waits, labels, CPU and GPU writes into what draws read, targets that become others,
 //                          memory that is mapped and unmapped
 #include "conf/conf_case.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -49,10 +51,11 @@ std::vector<uint32_t> TexSharps(const Cmd::Target& t) {
 }
 std::vector<uint32_t> Pointer(uint64_t a) { return {static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32u)}; }
 
-} // namespace
-
-PSM_TEST(threads_many_draws) {
-	CONF_START();
+// `stores`, as a game's: the vertex shader of every sixth writes memory, which nobody reads, and every third has a table
+// of vertex buffers in memory; every twentieth is behind a wait packet whose word is there. (Not a label's: the GPU has so
+// little to do here that each label would end a command buffer.)
+void ManyDraws(bool stores) {
+	const std::string  name = stores ? "threads_storing_draws" : "threads_many_draws";
 	constexpr uint32_t W_ = 320, H_ = 160;
 	const uint32_t     draws = EnvCount("PSM_CONF_DRAWS", 5000), frames = EnvCount("PSM_CONF_FRAMES", 12);
 	const Cmd::Target  out[2] = {NewTarget(W_, H_), NewTarget(W_, H_, Rgba16F)};
@@ -84,6 +87,20 @@ PSM_TEST(threads_many_draws) {
 		quads[i] = QuadVertices(x, y, x + 0.1f, y + 0.2f);
 	}
 	const uint64_t vertices = Upload(quads.data(), quads.size() * sizeof(Six), 256);
+	const uint64_t stored = Alloc(8 * 256, 256), word = Alloc(8, 256);
+	// The tables: 64 tiles of two vertex attributes each.
+	std::vector<uint64_t> vertex_tables;
+	for (uint32_t i = 0; i < 64 && stores; i++) {
+		const float         x = -1.0f + 0.1f * static_cast<float>(i % 20), y = -1.0f + 0.2f * static_cast<float>(i % 10);
+		std::vector<Vertex> v;
+		for (const auto& [a, b] : {std::pair<float, float> {0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}}) v.push_back({{x + 0.1f * a, y + 0.2f * b, 0, 1}, {a, b, 0.5f, 1}});
+		const uint64_t at    = Upload(v.data(), v.size() * sizeof(Vertex));
+		const auto     words = Words({W(BufferSharp(at, 32, 6, F32x4_FLOAT)), W(BufferSharp(at + 16, 32, 6, F32x4_FLOAT))});
+		vertex_tables.push_back(Upload(words.data(), words.size() * 4, 256));
+	}
+	const uint32_t attribs[] = {0u | (311u << 5u), 1u | (311u << 5u)};
+	const uint64_t semantics = Upload(attribs, sizeof attribs);
+	const uint64_t vs_tables = VertexTableShader(Sh::vs_table, std::size(Sh::vs_table), 0, 2, {0, 12});
 	Cmd            c;
 	const uint32_t in_pass = std::max(draws / 20u, 1u);
 	for (uint32_t i = 0; i < draws; i++) {
@@ -93,6 +110,23 @@ PSM_TEST(threads_many_draws) {
 			c.Color(0, out[(i / in_pass) % 2]);
 			c.Cx(Pm4::CB_TARGET_MASK, 0xfu);
 			c.Viewport(W_, H_);
+		}
+		if (stores && i % 20 == 19) {
+			c.w.insert(c.w.end(), {0xc0053c00u, 0x13u, static_cast<uint32_t>(word), static_cast<uint32_t>(word >> 32u), 0u, 0xffffffffu, 10u});
+		}
+		if (stores && i % 6 == 0) {
+			c.Vs(CONF_VS(vs_counted), W(BufferSharp(stored + (i / 6 % 8) * 256, 4, 1, F32_UINT)));
+			c.Scissor(i % 64, i % 32, 8, 8);
+			c.Ps(CONF_PS(ps_color), W({0, 0.5f, 1, 1}));
+			c.DrawAuto(3);
+			c.Scissor(0, 0, W_, H_);
+			continue;
+		}
+		if (stores && i % 3 == 1) {
+			c.Vs(vs_tables, Words({Pointer(vertex_tables[i % vertex_tables.size()]), Pointer(semantics)}));
+			c.Ps(CONF_PS(ps_attr), {0u});
+			c.DrawAuto(6);
+			continue;
 		}
 		c.Vs(CONF_VS(vs_pull), VertexSharp(vertices + uint64_t {i} * sizeof(Six), 6));
 		switch (i % 3) {
@@ -106,6 +140,12 @@ PSM_TEST(threads_many_draws) {
 		}
 		c.DrawAuto(6);
 	}
+	const auto waits = reinterpret_cast<uint64_t (*)()>(Symbol("_ZN4Libs8Graphics3Psm17CountPrepareWaitsEv"));
+	const auto waited = waits != nullptr ? waits() : 0;
+	// psm.h Counters: command buffers, waits for the GPU, render passes.
+	const auto counters = reinterpret_cast<const std::atomic<uint64_t>* (*)()>(Symbol("_ZN4Libs8Graphics3Psm11GetCountersEv"));
+	uint64_t   was[3] {};
+	for (int i = 0; i < 3 && counters != nullptr; i++) was[i] = counters()[i];
 	std::vector<double> ms;
 	for (uint32_t f = 0; f < frames; f++) {
 		const double begin = NowMs();
@@ -115,18 +155,20 @@ PSM_TEST(threads_many_draws) {
 	const double first = ms[0];
 	if (ms.size() > 2) ms.erase(ms.begin(), ms.begin() + 2);
 	std::sort(ms.begin(), ms.end());
-	std::fprintf(stderr, "BENCH threads=%s draws %u: first %.2f ms, then min %.2f median %.2f max %.2f ms a frame (%.2f us a draw)\n",
-	             std::getenv("NPS5_PSM_THREADS") != nullptr ? std::getenv("NPS5_PSM_THREADS") : "0", draws, first, ms.front(),
-	             ms[ms.size() / 2], ms.back(), ms[ms.size() / 2] * 1000.0 / draws);
+	std::fprintf(stderr, "BENCH %s threads=%s draws %u: first %.2f ms, then min %.2f median %.2f max %.2f ms a frame (%.2f us a draw), %.1f waits for the third\n",
+	             name.c_str(), std::getenv("NPS5_PSM_THREADS") != nullptr ? std::getenv("NPS5_PSM_THREADS") : "0", draws, first, ms.front(),
+	             ms[ms.size() / 2], ms.back(), ms[ms.size() / 2] * 1000.0 / draws, waits != nullptr ? static_cast<double>(waits() - waited) / frames : 0.0);
+	if (counters != nullptr) {
+		std::fprintf(stderr, "BENCH %s a frame: %.1f command buffers, %.1f waits for the GPU, %.1f passes\n", name.c_str(), static_cast<double>(counters()[0] - was[0]) / frames,
+		             static_cast<double>(counters()[1] - was[1]) / frames, static_cast<double>(counters()[2] - was[2]) / frames);
+	}
 	uint64_t hash = 0xcbf29ce484222325ull;
 	for (uint32_t i = 0; i < 2; i++) {
 		Cmd r;
-		hash = Hash(Render(r, out[i], i == 0 ? "threads_many_draws_0" : "threads_many_draws_1"), hash);
+		hash = Hash(Render(r, out[i], (name + (i == 0 ? "_0" : "_1")).c_str()), hash);
 	}
-	std::fprintf(stderr, "HASH threads_many_draws %016llx\n", static_cast<unsigned long long>(hash));
+	std::fprintf(stderr, "HASH %s %016llx\n", name.c_str(), static_cast<unsigned long long>(hash));
 }
-
-namespace {
 
 constexpr uint32_t Side = 128, Targets = 4, Slots_ = 24;
 
@@ -161,6 +203,11 @@ uint64_t Stream(uint32_t seed) {
 	constexpr auto ExtraBytes = uint64_t {64} << 10u;
 	bool           mapped     = false;
 	const uint64_t label      = Alloc(8, 8);
+	// What a vertex shader writes to (the first word), and behind it, in the same buffer, a table of a later draw.
+	const uint64_t stored = Alloc(64, 256);
+	const auto     table  = W(BufferSharp(consts + 9 * 32, 32, 1, F32x4_FLOAT));
+	std::memcpy(HostAs<uint32_t>(stored + 32), table.data(), table.size() * 4);
+	CpuWrote(stored, 64);
 
 	Cmd        c;
 	uint32_t   bound = 0;
@@ -244,6 +291,17 @@ uint64_t Stream(uint32_t seed) {
 			case 10: c.Scissor(rng(64), rng(64), 32 + rng(64), 32 + rng(64)); break;
 			case 11: c.Scissor(0, 0, Side, Side); break;
 			case 12: c.Cx(Pm4::CB_BLEND0_CONTROL, rng(2) != 0 ? 4u | (5u << 8u) | (1u << 30u) : 0u); break;
+			case 13: // a draw that writes memory, and one that reads its table there
+			case 14:
+				c.Vs(CONF_VS(vs_counted), W(BufferSharp(stored, 4, 16, F32_UINT)));
+				c.Ps(CONF_PS(ps_color), W({rng.unit(), rng.unit(), rng.unit(), 0.5f}));
+				c.DrawAuto(3);
+				if (rng(8) == 0) {
+					c.Vs(CONF_VS(vs_pull), VertexSharp(slots + rng(Slots_) * sizeof(Six), 6));
+					c.Ps(CONF_PS(ps_cbuf_table), Pointer(stored + 32));
+					c.DrawAuto(6);
+				}
+				break;
 			default: {
 				const uint64_t v = mapped && rng(8) == 0 ? extra : slots + rng(Slots_) * sizeof(Six);
 				c.Vs(CONF_VS(vs_pull), VertexSharp(v, 6));
@@ -271,6 +329,16 @@ uint64_t Stream(uint32_t seed) {
 }
 
 } // namespace
+
+PSM_TEST(threads_many_draws) {
+	CONF_START();
+	ManyDraws(false);
+}
+
+PSM_TEST(threads_storing_draws) {
+	CONF_START();
+	ManyDraws(true);
+}
 
 PSM_TEST(threads_random_streams) {
 	CONF_START();

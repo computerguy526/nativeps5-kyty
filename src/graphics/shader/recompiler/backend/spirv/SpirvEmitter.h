@@ -183,6 +183,15 @@ HostWaveClusters GetHostWaveClusters();
 // or with exact = true and a clock faster than 100 MHz the divisor (a power of two stays a shift).
 [[nodiscard]] HostShaderClock RealtimeClockScale(double timestamp_period_ns, bool exact);
 
+// KYTY_REFUSE_FLAT_WRITES=1 (default off): a program that writes through a FLAT/GLOBAL address (not scratch) is
+// refused at translation (its draws/dispatches skipped, logged once) instead of stopping the emulator in the
+// emitter's validation ("writable FLAT/GLOBAL addresses require GPU ownership tracking", rc 65). PPSA03671: a
+// software-RT kernel met after the first level load. The program's memory slot index out of range counts as a
+// write (the emitter refuses that too). Pure IR walk: tests/psm/flat_writes_test (synthetic programs).
+[[nodiscard]] bool HasWritableFlatGlobal(const IR::Program& program);
+[[nodiscard]] bool RefuseFlatWritesOn();
+void SetRefuseFlatWrites(bool on); // tests
+
 // mip_stats_records=false emits the plain variant of a GET_LOD_STATS-instrumented pixel shader:
 // the same bindings and code, without the per-sample feedback (and so without its storage-buffer
 // atomics, which force depth/stencil tests after the shader for a shader that can discard).

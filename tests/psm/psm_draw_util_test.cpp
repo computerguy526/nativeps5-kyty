@@ -2,8 +2,12 @@
 // Scissor rules and primitive expansion of guest draws (psm_draw_util.h), CPU only.
 
 #include "graphics/psm/psm_draw_util.h"
+#include "graphics/psm/psm_records.h"
+#include "graphics/psm/psm_shader.h"
 #include "psm_test.h"
 
+#include <array>
+#include <cstring>
 #include <vector>
 
 namespace Libs::Graphics::Psm {
@@ -258,6 +262,34 @@ PSM_TEST(a_target_is_noted_once_a_frame) {
 	PSM_CHECK(budget.NoteTarget(2, 1) && budget.NoteTarget(1, 1) && budget.NoteTarget(1, 2));
 }
 
+// Only an object with its own depth may be missing for a frame.
+PSM_TEST(what_leaves_a_hole) {
+	constexpr uint32_t Less = 1, Equal = 2, LessEqual = 3, GreaterEqual = 6, Always = 7;
+	for (const uint32_t compare: {Less, LessEqual, GreaterEqual}) {
+		PSM_CHECK(StandsAlone(true, true, compare, 300));
+		PSM_CHECK(!StandsAlone(true, false, compare, 300)); // behind a pre-pass, or a light
+		PSM_CHECK(!StandsAlone(true, true, compare, 3) && !StandsAlone(true, true, compare, 6)); // over the whole picture
+	}
+	PSM_CHECK(!StandsAlone(true, true, Equal, 300) && !StandsAlone(true, false, Equal, 300));
+	PSM_CHECK(!StandsAlone(false, false, Less, 300) && !StandsAlone(false, true, Less, 300));
+	PSM_CHECK(!StandsAlone(true, true, Always, 300) && !StandsAlone(true, true, 0, 300));
+}
+
+// A few of them: not the scene.
+PSM_TEST(only_a_few_draws_are_left_out) {
+	PipelineBudget budget(6'000'000);
+	budget.NoteTarget(0x1000, 7);
+	for (uint32_t i = 0; i < PipelineBudget::MostLeftOut; i++) {
+		PSM_CHECK(!budget.LeftOutEnough());
+		budget.NoteLeftOut();
+	}
+	PSM_CHECK(budget.LeftOutEnough());
+	budget.NoteTarget(0x2000, 7); // another target of the frame
+	PSM_CHECK(budget.LeftOutEnough());
+	budget.NoteTarget(0x1000, 8); // the next frame
+	PSM_CHECK(!budget.LeftOutEnough());
+}
+
 PSM_TEST(a_converted_record_becomes_a_direct_draw) {
 	DrawArgs indirect, direct;
 	indirect.kind       = DrawArgs::Kind::IndexedIndirect;
@@ -311,6 +343,320 @@ PSM_TEST(a_query_box_writes_no_target) {
 	PSM_CHECK(WritesTargets(0, true, false, true, false, false));
 	PSM_CHECK(WritesTargets(0, true, false, false, true, false));
 	PSM_CHECK(WritesTargets(0, true, false, false, false, true));
+}
+
+PSM_TEST(the_record_before_the_newest_is_found_only_when_done) {
+	DelayedRing ring;
+	uint64_t    gpu  = 0;
+	const auto  done = [&](uint64_t tick) { return tick <= gpu; };
+	PSM_CHECK(ring.Before(-1, done) == -1);
+	const int a = ring.Writable(-1, done);
+	ring.Written(a, 1, 1);
+	gpu = 1;
+	PSM_CHECK(ring.Before(ring.Newest(2, done), done) == -1); // the first result has none before it
+	const int b = ring.Writable(ring.Newest(2, done), done);
+	ring.Written(b, 2, 2);
+	PSM_CHECK(ring.Before(ring.Newest(3, done), done) == -1); // b not done: the newest is a, nothing before it
+	gpu = 2;
+	PSM_CHECK(ring.Newest(3, done) == b && ring.Before(b, done) == a);
+	// A gap in the copies (one frame without a slot): no "before", the newest stands alone.
+	const int c = ring.Writable(b, done);
+	ring.Written(c, 3, 3);
+	gpu = 3;
+	PSM_CHECK(ring.Before(ring.Newest(4, done), done) == b);
+}
+
+PSM_TEST(an_old_record_is_drawn_only_while_it_holds_still) {
+	const uint32_t empty[10] {};
+	const uint32_t burst[10] = {2, 1, 1, 0, 360, 0, 0, 0, 0x1000, 5};
+	uint32_t       moved[10];
+	std::memcpy(moved, burst, sizeof(moved));
+	moved[4] = 288; // particles died
+	uint32_t ring2[10];
+	std::memcpy(ring2, burst, sizeof(ring2));
+	ring2[8] = 0x2000; // same count, the game's other buffer
+	PSM_CHECK(SteadyRecord(empty, nullptr) == StaleRecord::Nothing);
+	PSM_CHECK(SteadyRecord(empty, empty) == StaleRecord::Nothing);
+	PSM_CHECK(SteadyRecord(burst, burst) == StaleRecord::Draw);
+	// Negative controls: each of these was drawn from the old result before (black particles).
+	PSM_CHECK(SteadyRecord(burst, nullptr) == StaleRecord::Cpu);
+	PSM_CHECK(SteadyRecord(burst, empty) == StaleRecord::Cpu);
+	PSM_CHECK(SteadyRecord(empty, burst) == StaleRecord::Cpu);
+	PSM_CHECK(SteadyRecord(moved, burst) == StaleRecord::Cpu);
+	PSM_CHECK(SteadyRecord(ring2, burst) == StaleRecord::Cpu);
+}
+
+// A goo blob breaks: the record of frame f is rec[f]; the draw of frame f sees the conversion of frame f - 2 (the GPU two behind).
+// The old way draws rec[f - 2] whenever it is not empty; the new one only when rec[f - 2] == rec[f - 3], else reads rec[f].
+PSM_TEST(a_burst_of_particles_is_never_drawn_from_another_frames_record) {
+	std::vector<std::array<uint32_t, 10>> rec(40);
+	for (uint32_t f = 10; f < 30; f++) { // 20 frames of liquid, counts falling, the game's two index buffers in turn
+		rec[f] = {3, 1, 1, 0, (30 - f) * 24, 0, 0, 0, (f & 1) != 0 ? 0x2000u : 0x1000u, 5};
+	}
+	for (uint32_t f = 30; f < 36; f++) { // a steady emitter: the same record six frames
+		rec[f] = {1, 1, 1, 0, 48, 0, 0, 0, 0x3000, 5};
+	}
+	int old_wrong = 0, new_wrong = 0, cpu = 0, drawn = 0;
+	for (uint32_t f = 3; f < rec.size(); f++) {
+		const auto& now = rec[f];
+		const auto& stale = rec[f - 2];
+		const bool  stale_empty = stale[0] == 0 || stale[1] == 0 || stale[4] == 0;
+		const bool  now_empty   = now[0] == 0 || now[1] == 0 || now[4] == 0;
+		if (!stale_empty && stale != now) old_wrong++;
+		if (stale_empty && !now_empty) old_wrong++;
+		switch (SteadyRecord(stale.data(), rec[f - 3].data())) {
+			case StaleRecord::Cpu: cpu++; break; // = rec[f]: right
+			case StaleRecord::Draw: drawn++; new_wrong += stale != now ? 1 : 0; break;
+			case StaleRecord::Nothing: new_wrong += now_empty ? 0 : 1; break;
+		}
+	}
+	PSM_CHECK(old_wrong >= 20); // negative control: every liquid frame was drawn from another frame's record
+	// The new way misses 4 frames, none with a changing record: the burst's first two (nothing drawn yet: the same lag as before)
+	// and the two after the steady emitter stopped (its own unchanged record, two frames longer). Never a moving one.
+	PSM_CHECK(new_wrong == 4);
+	PSM_CHECK(cpu >= 18 && drawn >= 2);
+}
+
+PSM_TEST(pending_builds_never_wrap) {
+	PSM_CHECK(PendingOf(1962, 2019, 0) == 0); // the playtest's totals line: 2^64 - 57 before
+	PSM_CHECK(PendingOf(100, 60, 10) == 30);
+	PSM_CHECK(PendingOf(0, 0, 0) == 0);
+	PSM_CHECK(uint64_t {1962} - 2019 - 0 > uint64_t {1} << 63); // negative control: the old formula
+}
+
+// meshnow K3 (mode 4): per-site prove-then-trust.
+static constexpr uint64_t kMs = 1'000'000, kIdle = 2000 * kMs;
+PSM_TEST(a_new_site_is_proved_before_it_is_trusted) {
+	MeshSite site;
+	uint64_t now = 1 * kMs;
+	int      cpu = 0;
+	for (int f = 0; f < 10; f++, now += 16 * kMs) {
+		uint32_t gen = 0;
+		const auto path = site.Draw(7, 0, now, kIdle, 3, &gen);
+		if (path == MeshPath::Prove) {
+			cpu++;
+			site.Result(gen, true, 3);
+		} else {
+			PSM_CHECK(path == MeshPath::Gpu);
+		}
+	}
+	PSM_EQ(cpu, 3); // exactly three CPU-drawn frames
+	PSM_CHECK(site.state == MeshSite::State::Trusted);
+	MeshSite at_once; // control: PROVE=0 trusts at once
+	PSM_CHECK(at_once.Draw(7, 0, now, kIdle, 0) == MeshPath::Gpu);
+}
+
+PSM_TEST(a_site_that_differs_is_refused_for_the_level) {
+	for (int control = 0; control < 2; control++) {
+		MeshSite site;
+		uint64_t now = 1 * kMs;
+		int      gpu = 0;
+		for (int f = 0; f < 20; f++, now += 16 * kMs) {
+			uint32_t gen  = 0;
+			const auto path = site.Draw(7, 0, now, kIdle, 3, &gen);
+			if (path == MeshPath::Prove) {
+				site.Result(gen, control == 1 || f != 1, 3); // one differing word in the second proving frame
+			}
+			gpu += path == MeshPath::Gpu ? 1 : 0;
+		}
+		if (control == 0) {
+			PSM_CHECK(site.state == MeshSite::State::Refused);
+			PSM_EQ(gpu, 0);
+			PSM_CHECK(site.Draw(9, 0, now, kIdle, 3) == MeshPath::Cpu); // new inputs do not lift it within the level
+			PSM_CHECK(site.Draw(9, 0, now + kIdle, kIdle, 3) == MeshPath::Prove); // the idle restart (next level) does
+		} else {
+			PSM_CHECK(site.state == MeshSite::State::Trusted); // control: equal words
+			PSM_EQ(gpu, 17);
+		}
+	}
+}
+
+PSM_TEST(changed_inputs_or_writers_prove_again) {
+	MeshSite site;
+	uint32_t gen = 0;
+	for (int f = 0; f < 3; f++) {
+		(void)site.Draw(7, 1, uint64_t(f + 1) * kMs, kIdle, 3, &gen);
+		site.Result(gen, true, 3);
+	}
+	PSM_CHECK(site.Draw(7, 1, 5 * kMs, kIdle, 3) == MeshPath::Gpu);
+	PSM_CHECK(site.Draw(8, 1, 6 * kMs, kIdle, 3, &gen) == MeshPath::Prove); // inputs
+	const auto old = gen;
+	for (int f = 0; f < 3; f++) {
+		(void)site.Draw(8, 1, uint64_t(f + 7) * kMs, kIdle, 3, &gen);
+		site.Result(gen, true, 3);
+	}
+	PSM_CHECK(site.Draw(8, 1, 11 * kMs, kIdle, 3) == MeshPath::Gpu);
+	PSM_CHECK(site.Draw(8, 2, 12 * kMs, kIdle, 3, &gen) == MeshPath::Prove); // writers
+	PSM_CHECK(!site.Result(old, false, 3) && site.state == MeshSite::State::Proving); // a stale compare is not counted
+}
+
+PSM_TEST(two_seconds_idle_prove_again) {
+	MeshSite site;
+	uint32_t gen = 0;
+	for (int f = 0; f < 3; f++) {
+		(void)site.Draw(7, 0, uint64_t(f + 1) * kMs, kIdle, 3, &gen);
+		site.Result(gen, true, 3);
+	}
+	PSM_CHECK(site.Draw(7, 0, 1000 * kMs, kIdle, 3) == MeshPath::Gpu); // 1 s gap: still trusted
+	PSM_CHECK(site.Draw(7, 0, 3000 * kMs, kIdle, 3) == MeshPath::Prove); // 2 s: proved again
+}
+
+PSM_TEST(watch_mode_compares_every_draw) {
+	PSM_EQ(MeshProveDraws(nullptr), 3u);
+	PSM_EQ(MeshProveDraws("all"), MeshProveAll);
+	PSM_EQ(MeshProveDraws("0"), 0u);
+	PSM_EQ(MeshProveDraws("60"), 60u);
+	PSM_EQ(MeshProveDraws("61"), 3u);
+	PSM_EQ(MeshProveDraws("x"), 3u);
+	MeshSite site;
+	uint32_t gen = 0;
+	for (int f = 0; f < 500; f++) {
+		PSM_CHECK(site.Draw(7, 0, uint64_t(f + 1) * 16 * kMs, kIdle, MeshProveAll, &gen) == MeshPath::Prove);
+		site.Result(gen, true, MeshProveAll);
+	}
+}
+
+// Mode 4 draws what mode 0 would: the record of this frame, converted behind its writer. The burst model of the STEADY
+// test, here per frame: mode 4 reads rec[f] (the GPU conversion in the same frame), mode 3 the record of two frames ago.
+PSM_TEST(no_frame_is_drawn_from_another_frames_record) {
+	std::vector<std::array<uint32_t, 10>> rec(40);
+	for (uint32_t f = 10; f < 30; f++) {
+		rec[f] = {3, 1, 1, 0, (30 - f) * 24, 0, 0, 0, (f & 1) != 0 ? 0x2000u : 0x1000u, 5};
+	}
+	for (uint32_t f = 30; f < 36; f++) {
+		rec[f] = {1, 1, 1, 0, 48, 0, 0, 0, 0x3000, 5};
+	}
+	MeshSite site;
+	int      wrong4 = 0, wrong3 = 0, cpu3 = 0;
+	for (uint32_t f = 3; f < rec.size(); f++) {
+		uint32_t   gen  = 0;
+		const auto path = site.Draw(7, 0, uint64_t(f + 1) * 16 * kMs, kIdle, 3, &gen);
+		const auto& drawn4 = rec[f]; // Prove: the CPU read of this frame; Gpu: the conversion of this frame's record
+		if (path == MeshPath::Prove) site.Result(gen, true, 3);
+		wrong4 += drawn4 != rec[f] ? 1 : 0;
+		// control: mode 3 without STEADY draws rec[f - 2]; with STEADY it reads on the CPU where the record moved
+		const auto& stale = rec[f - 2];
+		const bool  stale_empty = stale[0] == 0 || stale[1] == 0 || stale[4] == 0;
+		const bool  now_empty   = rec[f][0] == 0 || rec[f][1] == 0 || rec[f][4] == 0;
+		wrong3 += (!stale_empty && stale != rec[f]) || (stale_empty && !now_empty) ? 1 : 0;
+		cpu3 += SteadyRecord(stale.data(), rec[f - 3].data()) == StaleRecord::Cpu ? 1 : 0;
+	}
+	PSM_EQ(wrong4, 0);
+	PSM_CHECK(wrong3 >= 20 && cpu3 >= 4); // negative control (the mode-3 numbers of the STEADY test)
+}
+
+// Mode 4 does not hold the record behind an unknown kernel's counts (FRAME_DONE and the bounded records do that job).
+PSM_TEST(nothing_is_held_behind_an_unknown_kernels_counts) {
+	MeshSite site;
+	int      held4 = 0, held3 = 0;
+	for (uint64_t f = 0; f < 200; f++) {
+		const uint64_t counts = f >= 50 && f < 60 ? f + 1 : (f >= 60 ? 60 : 0); // g_native_counts_frame set in 50..59
+		uint32_t       gen    = 0;
+		const auto     path   = site.Draw(7, 0, (f + 1) * 16 * kMs, kIdle, 3, &gen);
+		if (path == MeshPath::Prove) site.Result(gen, true, 3);
+		held4 += f >= 50 && path != MeshPath::Gpu ? 1 : 0;
+		held3 += f >= 50 && Records::HoldAt(f, counts, 0, 60).waits ? 1 : 0;
+	}
+	PSM_EQ(held4, 0);
+	PSM_CHECK(held3 >= 60); // control: mode 3's HoldAt holds 60 frames
+}
+
+PSM_TEST(mode4_eligibility) {
+	PSM_CHECK(MeshEligible(1, 0, 0, false, true, 900) == MeshRefusal::None);
+	PSM_CHECK(MeshEligible(2, 0, 0, false, true, 900) == MeshRefusal::Count);
+	PSM_CHECK(MeshEligible(1, 0x1000, 0, false, true, 900) == MeshRefusal::Count);
+	PSM_CHECK(MeshEligible(1, 0, 4, false, true, 900) == MeshRefusal::Split);
+	PSM_CHECK(MeshEligible(1, 0, 0, true, true, 900) == MeshRefusal::Restart);
+	PSM_CHECK(MeshEligible(1, 0, 0, false, true, 0) == MeshRefusal::NoSize);
+	PSM_CHECK(MeshEligible(1, 0, 0, false, false, 0) == MeshRefusal::None);
+}
+
+// NPS5_PSM_RECT_INDIRECT: an indirect rectangle-list record as the rect vertex variant draws it.
+PSM_TEST(rect_indirect_record_six_vertices_a_rectangle) {
+	const auto r = RectIndirectRecord(6, 2, 9, 4);
+	PSM_CHECK(r.vertices == 12 && r.instances == 2 && r.first == 18 && r.first_instance == 4);
+	PSM_CHECK(RectIndirectRecord(3, 1, 0, 0).vertices == 6);
+	PSM_CHECK(RectIndirectRecord(5, 1, 0, 0).vertices == 6); // a partial rectangle draws nothing more
+	PSM_CHECK(RectIndirectRecord(0, 1, 0, 0).vertices == 0);
+}
+
+// Negative controls: absurd records (garbage the GPU has not written yet) draw nothing.
+PSM_TEST(rect_indirect_record_absurd_draws_nothing) {
+	PSM_CHECK(RectIndirectRecord(0xffffffffu, 1, 0, 0).vertices == 0);
+	PSM_CHECK(RectIndirectRecord(0xffffffffu, 1, 0, 0).instances == 0);
+	PSM_CHECK(RectIndirectRecord(6, 70000, 0, 0).vertices == 0);
+	PSM_CHECK(RectIndirectRecord(3u * 4194304u, 1, 0, 0).vertices == 6u * 4194304u);
+	PSM_CHECK(RectIndirectRecord(3u * 4194305u, 1, 0, 0).vertices == 0);
+}
+
+// rcreview 12-15: only what the rect vertex variant draws is native; the rest stays on the CPU read (no plain triangles, no drop).
+PSM_TEST(rect_indirect_native_only_for_the_rect_variant) {
+	PSM_CHECK(RectIndirectNative(true, false, false, 0, 1, 0));    // one record: its stride is not used
+	PSM_CHECK(RectIndirectNative(true, false, false, 0, 8, 16));
+	PSM_CHECK(RectIndirectNative(true, false, false, 0, 1, 18));
+	PSM_CHECK(!RectIndirectNative(false, false, false, 0, 1, 16)); // word off
+	PSM_CHECK(!RectIndirectNative(true, true, false, 0, 1, 20));   // indexed
+	PSM_CHECK(!RectIndirectNative(true, false, true, 0, 1, 16));   // a mesh draw
+	PSM_CHECK(!RectIndirectNative(true, false, false, 1, 1, 16));  // vertex buffers: no rect variant
+	PSM_CHECK(!RectIndirectNative(true, false, false, 0, 4, 18));  // records the converter cannot step
+}
+
+// NPS5_PSM_REFUSE_LOG: a few lines per (reason, primitive type), bounded kinds and lines; reasons compared by pointer.
+PSM_TEST(refusal_log_bounds) {
+	static const char* const mesh = "mesh indirect";
+	static const char* const rect = "rect list";
+	RefusalLog log(2, 2, 5);
+	PSM_CHECK(log.Take(mesh, 17));
+	PSM_CHECK(log.Take(mesh, 17));
+	PSM_CHECK(!log.Take(mesh, 17)); // per kind (2)
+	PSM_CHECK(log.Take(rect, 17));  // another reason, same primitive: another kind
+	PSM_CHECK(!log.Take(mesh, 4));  // a third kind: over the kinds bound (2)
+	PSM_CHECK(log.Take(rect, 17));  // 4 lines
+	PSM_CHECK(!log.Take(rect, 17));
+	RefusalLog total(10, 10, 2);
+	PSM_CHECK(total.Take(mesh, 1) && total.Take(mesh, 2));
+	PSM_CHECK(!total.Take(rect, 3)); // total bound (2)
+}
+
+PSM_TEST(noop_ps_stores_word) {
+	PSM_CHECK(NoopPsStoresOn("1"));
+	PSM_CHECK(!NoopPsStoresOn(nullptr));
+	PSM_CHECK(!NoopPsStoresOn(""));
+	PSM_CHECK(!NoopPsStoresOn("0"));
+	PSM_CHECK(!NoopPsStoresOn("2"));
+	PSM_CHECK(!NoopPsStoresOn("10"));
+	// The DB flags alone still decide when the word is off.
+	PSM_CHECK(PixelProgramTried(true, false, true, false, 0x11d2f70e00ull));
+	PSM_CHECK(!PixelProgramTried(false, false, true, false, 0x11d2f70e00ull));
+	// Word on: a target-less draw with a pixel shader is tried...
+	PSM_CHECK(PixelProgramTried(false, true, true, false, 0x11d2f70e00ull));
+	// ...but not one with targets (its flags decide), one whose target the renderer cannot take, or one without a pixel shader.
+	PSM_CHECK(!PixelProgramTried(false, true, false, false, 0x11d2f70e00ull));
+	PSM_CHECK(!PixelProgramTried(false, true, true, true, 0x11d2f70e00ull));
+	PSM_CHECK(!PixelProgramTried(false, true, true, false, 0));
+}
+
+// wolvchars: mesh programs are linked to the pixel shader's parameters (unpacked fields, relocations) only with
+// NPS5_PSM_MESH_FIELDS=1; vertex shaders always, rectangle lists and draws without a pixel shader never.
+PSM_TEST(mesh_programs_link_pixel_parameters_only_with_the_word) {
+	static_assert(LinksPixelParameters(true, false, false, false));
+	PSM_CHECK(LinksPixelParameters(true, false, false, false));  // vertex shader
+	PSM_CHECK(LinksPixelParameters(true, false, false, true));
+	PSM_CHECK(!LinksPixelParameters(true, true, false, false));  // mesh: as before (negative control)
+	PSM_CHECK(LinksPixelParameters(true, true, false, true));    // mesh with the word
+	PSM_CHECK(!LinksPixelParameters(true, false, true, true));   // rectangle list
+	PSM_CHECK(!LinksPixelParameters(true, true, true, true));
+	PSM_CHECK(!LinksPixelParameters(false, false, false, true)); // no pixel shader
+	PSM_CHECK(!LinksPixelParameters(false, true, false, true));
+}
+
+PSM_TEST(first_call_only_once) {
+	std::atomic<bool> done {false};
+	PSM_CHECK(FirstCall(done));
+	PSM_CHECK(!FirstCall(done));
+	PSM_CHECK(!FirstCall(done));
+	std::atomic<bool> other {false};
+	PSM_CHECK(FirstCall(other)); // per flag
 }
 
 PSM_TEST_MAIN()

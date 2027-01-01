@@ -1,3 +1,5 @@
+// psm-src: tests/psm/psm_dispcap_stub.mm
+// psm-src: tests/psm/psm_ptrcap_stub.cpp
 // The write watch of psm_memory.mm: a store by the CPU must never be missed, whatever else happens at
 // the same moment, and what NPS5_PSM_WATCH changes. No GPU work, no game.
 // -DPSM_WATCH_CONTROL: the adversarial part only, against a psm_memory.mm from before this test.

@@ -7,6 +7,7 @@
 #endif
 
 #include "common/compileWatch.h"
+#include "common/frameTimesLog.h"
 #include "common/cpuPlacement.h"
 #include "common/hangWatchdog.h"
 #include "common/kytyEvents.h"
@@ -1909,17 +1910,31 @@ void RecordFlip() {
 	KytyEvents::NoteFlip();
 	// KYTY_FRAME_TIMES_LOG=<file> (default off, independent of the hang trace): one line per guest
 	// flip, "t_us,interval_us" (present-thread clock), for frame-time percentiles and stutter counts.
-	static FILE* frame_log = [] {
+	// This thread presents: it only stores the row; a writer thread writes the file (common/frameTimesLog.h:
+	// a write that blocked here for seconds stopped every flip, the Rayman Keel-CP stall of 12-13).
+	// KYTY_FRAME_TIMES_LOG_SYNC=1 (default off, for A/B): this thread writes, a flush every 64 rows, as before.
+	static Common::FrameTimesLog* frame_log = []() -> Common::FrameTimesLog* {
 		const auto* path = std::getenv("KYTY_FRAME_TIMES_LOG");
-		return path != nullptr && path[0] != 0 ? std::fopen(path, "w") : nullptr;
+		FILE*       file = path != nullptr && path[0] != 0 ? std::fopen(path, "w") : nullptr;
+		if (file == nullptr) {
+			return nullptr;
+		}
+		Common::FrameTimesLog::Options options;
+		const auto*                    sync = std::getenv("KYTY_FRAME_TIMES_LOG_SYNC");
+		options.synchronous                 = sync != nullptr && sync[0] == '1' && sync[1] == 0;
+		return new Common::FrameTimesLog(
+		    [](void* user, const char* text, size_t bytes) {
+			    auto* out = static_cast<FILE*>(user);
+			    (void)std::fwrite(text, 1, bytes, out);
+			    (void)std::fflush(out);
+		    },
+		    file, options); // lives as long as the process
 	}();
 	if (frame_log != nullptr) {
 		static uint64_t previous = 0;
 		const auto      now      = NowNs();
 		if (previous != 0) {
-			std::fprintf(frame_log, "%" PRIu64 ",%" PRIu64 "\n", now / 1000u, (now - previous) / 1000u);
-			static uint32_t lines = 0;
-			if ((++lines & 63u) == 0) std::fflush(frame_log);
+			frame_log->Note(now / 1000u, (now - previous) / 1000u);
 		}
 		previous = now;
 	}

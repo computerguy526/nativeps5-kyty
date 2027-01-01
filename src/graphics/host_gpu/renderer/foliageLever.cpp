@@ -104,6 +104,13 @@ Effect ForDraw(uint64_t vs_hash, uint64_t ps_hash, bool ps_known) {
 	return g_active.Lookup(vs_hash, ps_hash, ps_known);
 }
 
+bool ListedNoStore(uint64_t vs_hash) {
+	if (!Enabled()) return false;
+	for (const auto& r: R().table.rows) // read-only after load
+		if (r.kind == Kind::Fast && r.vs == vs_hash && (r.ops & kOpNoStore) != 0) return true;
+	return false;
+}
+
 bool PrewarmEnabled() noexcept {
 	static const bool on = [] {
 		if (!Enabled()) return false;

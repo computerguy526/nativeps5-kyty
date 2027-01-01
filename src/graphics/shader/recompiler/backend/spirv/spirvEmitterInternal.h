@@ -215,6 +215,10 @@ struct EmitterState {
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
+	// KYTY_BDA_READ_CALL: this emission calls bda_read_dword (DefineBdaReadFunction) for the plain
+	// guarded dword reads; its function id (0: inline reads).
+	bool                                             bda_read_call           = false;
+	uint32_t                                         bda_read_function       = 0;
 	// KYTY_RT_FUNCTION: the module's one software BVH node test function (DefineBvhNodeTestFunction).
 	uint32_t                                         bvh_node_test_function  = 0;
 	// Native ray tracing (spirvEmitterRayQuery.cpp): function variables per site and emulated half.
@@ -868,6 +872,8 @@ bool LaneShareReuse(ValueEmitContext& low, ValueEmitContext& high, const IR::Ins
 void LaneShareReport(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
+// KYTY_BDA_READ_CALL (state.bda_read_call): u32 bda_read_dword(u64 guest address).
+void DefineBdaReadFunction(EmitterState& state);
 
 // 64-bit (OpTypeInt 64) guest/device address constant.
 uint32_t EmitDeviceAddressConstant(EmitterState& state, uint64_t value);

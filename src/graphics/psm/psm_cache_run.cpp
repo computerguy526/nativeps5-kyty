@@ -184,6 +184,12 @@ void NoteVerified(bool same_text) {
 	(same_text ? s.counters.verified : s.counters.reconverted)++;
 }
 
+void NoteTranslation() {
+	auto&            s = S();
+	std::scoped_lock lock(s.mutex);
+	s.counters.translations++;
+}
+
 void UseRecord(uint64_t key, uint64_t count) {
 	if (S().open) S().journal.Use(key, count);
 }
@@ -193,6 +199,20 @@ void NoteSkipped(uint64_t draws, uint64_t wait_ns) {
 	std::scoped_lock lock(s.mutex);
 	s.counters.skipped_draws += draws;
 	s.counters.wait_ns += wait_ns;
+}
+
+void NoteFrame(uint64_t now_ns) {
+	static uint64_t said_ns = 0;
+	static Counters said;
+	if (!S().open || now_ns - said_ns < 10'000'000'000ull) {
+		return;
+	}
+	const auto now = GetCounters();
+	if (said_ns != 0) {
+		std::fprintf(stderr, "[psm] %s\n", FormatLive(said, now).c_str());
+	}
+	said_ns = now_ns;
+	said    = now;
 }
 
 void NotePrepare(uint64_t done, uint64_t total, uint64_t ns, bool running) {

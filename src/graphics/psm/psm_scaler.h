@@ -22,6 +22,7 @@ struct Stats {
 	uint64_t refused = 0, resets = 0;
 	uint32_t scalers = 0, textures = 0; // alive
 	uint64_t bytes = 0;                 // of the scalers (measured when made) and textures alive
+	uint64_t prewarm_taken = 0;         // scalers a frame took ready-made (NPS5_PSM_SCALER_PREWARM)
 };
 [[nodiscard]] Stats GetStats() noexcept;
 
@@ -39,8 +40,10 @@ void Init(id<MTLDevice> device, const Order& order);
 
 struct TemporalJob {
 	id<MTLTexture> color = nil, depth = nil, motion = nil, output = nil;
-	// The pixels of the inputs in use (the top-left of the textures).
+	// The pixels of the inputs in use (the top-left of the textures). content: they may be fewer in another frame, so the
+	// scaler (and its history) is the same when all of them are.
 	uint32_t in_w = 0, in_h = 0;
+	bool     content = false;
 	float    jitter[2] {};   // in input pixels
 	float    mv_scale[2] {}; // the motion texture's values -> input pixels to the previous position
 	float    mv_bias[2] {};  // taken off the motion texture's values first (the jitter in them)
@@ -64,6 +67,15 @@ bool Temporal(id<MTLCommandBuffer> cb, const TemporalJob& job);
 bool Spatial(id<MTLCommandBuffer> cb, const SpatialJob& job);
 // Sharpens `texture` in place (a copy of it is read). RGBA16F or RG11B10F, RenderTarget or ShaderWrite.
 bool Sharpen(id<MTLCommandBuffer> cb, id<MTLTexture> texture, float strength);
+
+// `from`, made smaller (by up to 2), drawn over all of `to` (RGBA16F or RG11B10F, a render target).
+bool Shrink(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to);
+// What was done to a smaller picture, done to the large one: output = detail + (changed - small), the latter two (of one
+// size) stretched. Where that isn't a number: `changed`. The output: of the size of `detail`, RGBA16F, ShaderWrite.
+struct DetailJob {
+	id<MTLTexture> detail = nil, small = nil, changed = nil, output = nil;
+};
+bool Detail(id<MTLCommandBuffer> cb, const DetailJob& job);
 
 // A private texture of the scaler, one for each format, size and usage (and slot); kept until it
 // has not been asked for during 600 evaluations.

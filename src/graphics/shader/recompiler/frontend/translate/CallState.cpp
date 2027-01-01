@@ -105,6 +105,11 @@ void Translator::S_KYTY_CALL_STATE(const Decoder::Instruction& inst) {
 		EmitCallPartition(inst);
 		return;
 	}
+	if (static_cast<Decoder::CallStateOp>(inst.offset) ==
+	    Decoder::CallStateOp::TargetSlotCompare) {
+		EmitCallTargetSlot(inst);
+		return;
+	}
 	if (const auto split_op = static_cast<Decoder::CallStateOp>(inst.offset);
 	    split_op == Decoder::CallStateOp::SplitTargetCompare ||
 	    split_op == Decoder::CallStateOp::ShaderAddress) {
@@ -343,6 +348,33 @@ void Translator::EmitCallSplitAddress(const Decoder::Instruction& inst) {
 	const auto words = ExtractU64(address);
 	WriteOperand(lo_operand, words[0]);
 	WriteOperand(hi_operand, words[1]);
+}
+
+// KYTY_CALL_TARGET_SLOTS (ShaderCalls.h): SCC = the target pair s[reg:reg+1] equals call-target
+// slot k (shader-data dwords 2k, 2k+1 of the call-target block).
+void Translator::EmitCallTargetSlot(const Decoder::Instruction& inst) {
+	EXIT_IF(inst.word_count != 3u);
+	const uint32_t pair_reg = inst.raw[1];
+	const uint32_t slot     = inst.raw[2];
+	Decoder::Operand lo_operand;
+	Decoder::Operand hi_operand;
+	if (pair_reg == 106u) {
+		lo_operand.kind = Decoder::OperandKind::VccLo;
+		hi_operand.kind = Decoder::OperandKind::VccHi;
+	} else {
+		EXIT_IF(pair_reg + 1u >= 106u);
+		lo_operand.kind = Decoder::OperandKind::Sgpr;
+		lo_operand.reg  = pair_reg;
+		hi_operand      = lo_operand;
+		hi_operand.reg  = pair_reg + 1u;
+	}
+	EXIT_IF(slot >= 0x8000u);
+	const auto param = [&](uint32_t index) {
+		return IR::U32(ir.Emit(IR::ValueOpcode::CallStateParam,
+		                       {IR::Value(IR::CallTargetParamBase + index)}));
+	};
+	ir.SetScc(ir.LogicalAnd(ir.IEqual(ReadRawU32(lo_operand), param(slot * 2u)),
+	                        ir.IEqual(ReadRawU32(hi_operand), param(slot * 2u + 1u))));
 }
 
 // KYTY_CALL_PARTITIONS (ShaderCalls.h): the partition markers of an expanded call. The target pair

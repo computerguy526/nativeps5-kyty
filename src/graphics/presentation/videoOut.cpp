@@ -7,6 +7,8 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/flightRec.h"
+#include "common/guestAddress.h"
+#include "common/guestWords.h"
 #include "common/hangTrace.h"
 #include "common/hleWaitStats.h"
 #include "common/latTrace.h"
@@ -53,6 +55,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -939,8 +945,16 @@ static double AutoCapFloor() {
 	return f >= 1.0 && f <= 240.0 ? f : AutoCap::kDefaultFloorFps;
 }
 
+// KYTY_FPS_AUTOCAP_MAX=<10..240> (default unset = none): KYTY_FPS_LIMIT_MILLI=auto never goes
+// above it (autoCap.h; promotion mode too). A title's profile may set it (60).
+static double AutoCapMax() {
+	const char*  v = std::getenv("KYTY_FPS_AUTOCAP_MAX");
+	const double f = v != nullptr ? std::strtod(v, nullptr) : 0.0;
+	return f >= 10.0 && f <= 240.0 ? f : 0.0;
+}
+
 struct AutoCapRun {
-	AutoCap::Controller    controller {AutoCapFloor()};
+	AutoCap::Controller    controller {AutoCapFloor(), AutoCapMax()};
 	AutoCap::Estimator     estimator; // vblank thread only
 	AutoCap::WorkEstimator work;
 	AutoCap::PromoCap      promo; // KYTY_FPS_AUTOCAP=promotion, adaptive (ProMotion) screens
@@ -993,8 +1007,11 @@ static void AutoCapTick(AutoCapRun& r, bool enabled) {
 			log = r.controller.Changed();
 		}
 	}
-	const auto cap_milli =
-	    static_cast<uint32_t>((r.promo_on ? r.promo.Cap() : r.controller.Cap()) * 1000.0 + 0.5);
+	double cap = r.promo_on ? r.promo.Cap() : r.controller.Cap();
+	if (static const double ceiling = AutoCapMax(); r.promo_on && ceiling > 0.0 && (cap <= 0.0 || cap > ceiling)) {
+		cap = ceiling;
+	}
+	const auto cap_milli = static_cast<uint32_t>(cap * 1000.0 + 0.5);
 	st.cap_milli.store(cap_milli, std::memory_order_relaxed);
 	if (log && r.promo_on) {
 		const auto& s = r.controller.Current();
@@ -2153,8 +2170,88 @@ KYTY_SYSV_ABI void VideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* at
 	attribute->option |= option;
 }
 
+// nps5: KYTY_GUEST_WORDS (common/guestWords.h), once, before the title's renderer starts. A word must be on a mapped,
+// writable guest page (vm_region), so a wrong address is refused, not a crash.
+static void ApplyGuestWords() {
+	static bool done = false;
+	if (done) {
+		return;
+	}
+	done = true;
+	std::vector<GuestWords::Word> words;
+	const char*                   text = std::getenv("KYTY_GUEST_WORDS");
+	if (!GuestWords::Parse(text, words)) {
+		if (text != nullptr && *text != '\0') {
+			std::fprintf(stderr, "[guest-words] KYTY_GUEST_WORDS='%s': not <address>=<old>:<new>[,...]; nothing written\n", text);
+		}
+		return;
+	}
+	const auto lookup = [](uint64_t guest) -> uint32_t* {
+		auto* host = Guest::Ptr<uint32_t>(guest);
+#if defined(__APPLE__)
+		mach_vm_address_t       at   = reinterpret_cast<mach_vm_address_t>(host);
+		mach_vm_size_t          size = 0;
+		vm_region_basic_info_data_64_t info {};
+		mach_msg_type_number_t  count  = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t             object = MACH_PORT_NULL;
+		if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count,
+		                   &object) != KERN_SUCCESS ||
+		    at > reinterpret_cast<mach_vm_address_t>(host) || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {
+			return nullptr;
+		}
+#endif
+		return host;
+	};
+	const auto r = GuestWords::Apply(words, lookup);
+	if (r.refused) {
+		std::fprintf(stderr,
+		             "[guest-words] refused: guest 0x%" PRIx64 " holds %" PRIu32 " (0x%" PRIx32 "), not %" PRIu32 " or %" PRIu32
+		             " (or is not writable); nothing written\n",
+		             r.bad.address, r.bad_found, r.bad_found, r.bad.old_value, r.bad.new_value);
+#if defined(__APPLE__)
+		// KYTY_GUEST_WORDS_SCAN=1 (diagnosis): where the list's old words (in address order) are in the first 4 GiB of the
+		// guest space, so a wrong address can be corrected.
+		if (const char* scan = std::getenv("KYTY_GUEST_WORDS_SCAN"); scan != nullptr && scan[0] == '1') {
+			std::vector<uint32_t> needle;
+			for (const auto& w: words) needle.push_back(w.old_value);
+			const auto* bytes = reinterpret_cast<const unsigned char*>(needle.data());
+			const size_t n     = needle.size() * 4;
+			int          hits  = 0;
+			for (mach_vm_address_t at = Guest::Bias(); at < Guest::Bias() + (1ull << 32) && hits < 16;) {
+				mach_vm_size_t                 size = 0;
+				vm_region_basic_info_data_64_t info {};
+				mach_msg_type_number_t         count  = VM_REGION_BASIC_INFO_COUNT_64;
+				mach_port_t                    object = MACH_PORT_NULL;
+				if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info),
+				                   &count, &object) != KERN_SUCCESS) {
+					break;
+				}
+				if ((info.protection & VM_PROT_READ) != 0 && size < (1ull << 31)) {
+					const auto* lo = reinterpret_cast<const unsigned char*>(at);
+					for (const unsigned char* p = lo; hits < 16;) {
+						const auto* f = static_cast<const unsigned char*>(memmem(p, lo + size - p, bytes, n));
+						if (f == nullptr) break;
+						if ((reinterpret_cast<uintptr_t>(f) & 3u) == 0) {
+							std::fprintf(stderr, "[guest-words] scan: the old words are at guest 0x%" PRIx64 "\n", Guest::Addr(f));
+							hits++;
+						}
+						p = f + 1;
+					}
+				}
+				at += size;
+			}
+			std::fprintf(stderr, "[guest-words] scan: %d place(s)\n", hits);
+		}
+#endif
+	} else {
+		std::fprintf(stderr, "[guest-words] %d word(s) written, %d already set (first guest 0x%" PRIx64 ": %" PRIu32 " -> %" PRIu32 ")\n",
+		             r.written, r.already, words[0].address, words[0].old_value, words[0].new_value);
+	}
+}
+
 KYTY_SYSV_ABI int VideoOutOpen(int user_id, int bus_type, int index, const void* param) {
 	PRINT_NAME();
+	ApplyGuestWords();
 
 	EXIT_NOT_IMPLEMENTED(user_id != 255 && user_id != 0);
 	LOGF("\t param = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(param));
